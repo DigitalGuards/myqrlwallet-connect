@@ -186,7 +186,8 @@ async function preflightRelayEnforcesBinding() {
 // ── Wallet simulator ────────────────────────────────────────────
 
 class Wallet {
-  constructor({ closeOnTerminate, terminateDelayMs = 0 }) {
+  constructor({ closeOnTerminate, terminateDelayMs = 0, terminateReply = false }) {
+    this.terminateReply = terminateReply;
     this.closeOnTerminate = closeOnTerminate;
     this.terminateDelayMs = terminateDelayMs;
     this.kex = new KeyExchange(false);
@@ -245,6 +246,12 @@ class Wallet {
     if (plain.type === MessageType.TERMINATE) {
       this.terminated = true;
       if (this.terminateDelayMs > 0) await sleep(this.terminateDelayMs);
+      if (this.terminateReply) {
+        // What the web wallet does with a dApp TERMINATE: it sends its own
+        // encrypted TERMINATE and then leaves the channel.
+        await this.send({ type: MessageType.TERMINATE });
+        this.socket.emit('leave_channel', { channelId: this.channelId });
+      }
       if (this.closeOnTerminate)
         await ack(this.socket, 'close_channel', { channelId: this.channelId });
       return;
@@ -306,10 +313,11 @@ function newDapp(storageKey, { autoReconnect = false } = {}) {
 async function pairedSession({
   closeOnTerminate = true,
   terminateDelayMs = 0,
+  terminateReply = false,
   storageKey = `harness:${++scenarioCounter}`,
 } = {}) {
   const dapp = newDapp(storageKey);
-  const wallet = new Wallet({ closeOnTerminate, terminateDelayMs });
+  const wallet = new Wallet({ closeOnTerminate, terminateDelayMs, terminateReply });
   await wallet.pair(dapp);
   const accounts = await dapp.request({ method: 'qrl_requestAccounts' });
   assert.deepEqual(accounts, [WALLET_ADDRESS]);
@@ -678,6 +686,66 @@ scenario(
     assert.equal(restored.events.disconnect.length, 0);
   }
 );
+
+/**
+ * Delay the dApp's close_channel on the wire (sendDelayMs), or the relay's
+ * acknowledgement of the dApp's TERMINATE message (terminateAckDelayMs), so the
+ * wallet's reaction lands while the dApp close is on the wire or before the
+ * dApp has called close at all.
+ */
+function delaySends(dapp, { sendDelayMs = 0, terminateAckDelayMs = 0 }) {
+  const socket = dapp.connectionManager.socketClient.socket;
+  const emit = socket.emit.bind(socket);
+  socket.emit = (event, ...args) => {
+    const last = args.length - 1;
+    if (event === 'message' && terminateAckDelayMs > 0 && typeof args[last] === 'function') {
+      const callback = args[last];
+      args[last] = (response) => {
+        setTimeout(() => {
+          // socket.io drops the acknowledgement of a socket that was torn down.
+          if (socket.connected) callback(response);
+        }, terminateAckDelayMs);
+      };
+    }
+    if (event === 'close_channel' && sendDelayMs > 0) {
+      setTimeout(() => {
+        emit(event, ...args);
+      }, sendDelayMs);
+      return socket;
+    }
+    return emit(event, ...args);
+  };
+}
+
+const WALLET_TERMINATE_CASES = [
+  ['while the dApp close_channel is on the wire', { sendDelayMs: 300 }, 20],
+  ['before the dApp has called close', { terminateAckDelayMs: 300 }, 20],
+  ['after the dApp has finished', {}, 1500],
+];
+
+for (const [when, delays, replyDelayMs] of WALLET_TERMINATE_CASES) {
+  for (const call of ['disconnect', 'newConnection']) {
+    scenario(
+      `wallet answers TERMINATE with its own TERMINATE and a leave, ${when}: ${call}() succeeds on the first call`,
+      async () => {
+        const { dapp, wallet } = await pairedSession({
+          closeOnTerminate: false,
+          terminateReply: true,
+          terminateDelayMs: replyDelayMs,
+        });
+        delaySends(dapp, delays);
+        const outcome = await dapp[call]().catch((err) => {
+          throw new Error(`${call}() failed: ${err.message}`);
+        });
+        if (call === 'newConnection') assert.match(outcome, /^qrlconnect:\/\/\?q=/);
+        assert.equal(dapp.hasStoredSession(), false);
+        await waitFor(() => wallet.terminated, 'wallet to receive TERMINATE');
+        assert.equal(await walletSeesTombstone(wallet), true, 'the relay ends with a tombstone');
+        wallet.close();
+      }
+    );
+  }
+}
 
 for (const connect of ['getConnectionURI', 'newConnection']) {
   scenario(

@@ -53,3 +53,24 @@ export function makeTypedDemoPayload(account, chainId, now = Date.now()) {
     },
   };
 }
+
+/**
+ * What the example does with a provider `disconnect` event. Pure so the order
+ * of the checks can be tested.
+ *
+ * A reason that arrives while the provider is no longer disconnected belongs to
+ * a connection that was already replaced (a new pairing is in flight), so it
+ * must not reset the page.
+ */
+export function planDisconnect({ reason, relayActive, status, userDisconnected, hasStoredSession }) {
+  if (reason === 'session_not_restorable' || reason === 'owned_by_another_tab') {
+    if (status !== 'disconnected') return 'ignore';
+    if (!relayActive) return 'status-only';
+    return reason === 'owned_by_another_tab' ? 'show-owned-elsewhere' : 'show-not-restorable';
+  }
+  if (!relayActive) return 'status-only';
+  if (reason === 'wallet_away') return 'show-offline-hint';
+  if (userDisconnected) return 'show-disconnected';
+  if (hasStoredSession) return 'show-offline-hint';
+  return 'regenerate';
+}

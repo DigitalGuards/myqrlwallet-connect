@@ -2288,3 +2288,98 @@ describe('ConnectionManager retirement needs ownership, and a pairing keeps its 
     expect(owner.getStatus()).toBe(ConnectionStatus.WAITING);
   });
 });
+
+describe('ConnectionManager retirement survives the wallet goodbye', () => {
+  const TERMINATE_PLAINTEXT = JSON.stringify({ type: 'terminate' });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    nextJoinError = null;
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /**
+   * closeChannel() of the real SocketClient clears the channel id before it
+   * emits, so only the first caller can succeed, and tearing the socket down
+   * drops the acknowledgement still pending.
+   */
+  function realisticClose(socket: InstanceType<typeof MockSocketClient>) {
+    let settle!: (confirmed: boolean) => void;
+    let calls = 0;
+    socket.closeChannel.mockImplementation(() => {
+      calls += 1;
+      if (calls > 1) return Promise.resolve(false);
+      socket.channelId = null;
+      return new Promise<boolean>((resolve) => {
+        settle = resolve;
+      });
+    });
+    socket.disconnect.mockImplementation(() => {
+      socket.connected = false;
+      socket.channelId = null;
+      settle(false);
+    });
+    return {
+      acknowledge: () => {
+        settle(true);
+      },
+      calls: () => calls,
+    };
+  }
+
+  async function walletTerminateArrives(
+    cm: ConnectionManager,
+    kex: InstanceType<typeof MockKeyExchange>,
+    socket: InstanceType<typeof MockSocketClient>
+  ) {
+    kex.decryptMessage.mockResolvedValue(TERMINATE_PLAINTEXT);
+    socket.emit('message', walletCiphertext(cm));
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 20);
+    });
+  }
+
+  it.each(['disconnect', 'resetForNewChannel'] as const)(
+    '%s() succeeds when the wallet TERMINATE arrives while its own close is waiting for the relay',
+    async (call) => {
+      installBrowserStorage();
+      const { cm, socket, kex } = await pairedManager();
+      kex.exportPersisted.mockResolvedValue({ ...PERSISTED_KEX });
+      const close = realisticClose(socket);
+
+      const done = cm[call]();
+      await vi.waitFor(() => {
+        expect(close.calls()).toBe(1);
+      });
+      await walletTerminateArrives(cm, kex, socket);
+      close.acknowledge();
+
+      await expect(done).resolves.toBeUndefined();
+      expect(close.calls()).toBe(1);
+      await cm.disconnect().catch(() => undefined);
+    }
+  );
+
+  it('does not tear the session down on a wallet TERMINATE that arrives during a retirement', async () => {
+    installBrowserStorage();
+    const { cm, socket, kex } = await pairedManager();
+    kex.exportPersisted.mockResolvedValue({ ...PERSISTED_KEX });
+    const close = realisticClose(socket);
+    const terminated = vi.fn();
+    cm.on('session_terminated', terminated);
+
+    const done = cm.disconnect();
+    await vi.waitFor(() => {
+      expect(close.calls()).toBe(1);
+    });
+    await walletTerminateArrives(cm, kex, socket);
+
+    expect(terminated).not.toHaveBeenCalled();
+    expect(socket.disconnect).not.toHaveBeenCalled();
+    close.acknowledge();
+    await done;
+  });
+});

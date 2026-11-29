@@ -1183,6 +1183,45 @@ describe('QRLConnectProvider', () => {
     });
   });
 
+  describe('a refusal that is delivered while the provider resets', () => {
+    it.each(['newConnection', 'getConnectionURI'] as const)(
+      '%s() keeps the new pairing usable: no reasoned disconnect, and the account request reaches the wallet',
+      async (call) => {
+        const disconnectSpy = vi.fn<ProviderEvents['disconnect']>();
+        const connectSpy = vi.fn();
+        provider.on('disconnect', disconnectSpy);
+        provider.on('connect', connectSpy);
+        mockCM.accounts = [];
+        mockCM.getConnectionURI.mockImplementationOnce(() => {
+          // The old record's refusal arrives while the new pairing is issued.
+          mockCM.reason = 'session_not_restorable';
+          mockCM.emit('session_not_restorable');
+          mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
+          mockCM.reason = null;
+          return Promise.resolve('qrlconnect://?q=fresh');
+        });
+
+        await provider[call]();
+
+        expect(disconnectSpy.mock.calls.some(([event]) => event.reason !== undefined)).toBe(false);
+
+        // The handshake completes and the dApp asks for the account.
+        mockCM.status = ConnectionStatus.CONNECTED;
+        mockCM.emit('status_changed', ConnectionStatus.CONNECTED);
+        expect(connectSpy).toHaveBeenCalledTimes(1);
+        const request = provider.request({ method: 'qrl_requestAccounts' });
+        await vi.waitFor(() => {
+          expect(mockCM.sendJsonRpc).toHaveBeenCalledWith(
+            expect.objectContaining({ method: 'qrl_requestAccounts' })
+          );
+        });
+        const sent = mockCM.sendJsonRpc.mock.calls[0]?.[0];
+        mockCM.emit('jsonrpc_response', { jsonrpc: '2.0', id: sent?.id ?? 0, result: [ADDRESS_A] });
+        await expect(request).resolves.toEqual([ADDRESS_A]);
+      }
+    );
+  });
+
   describe('reason that becomes known in a tab that is already disconnected', () => {
     it('emits one disconnect event with the reason and no statusChanged', () => {
       const disconnectSpy = vi.fn<ProviderEvents['disconnect']>();
