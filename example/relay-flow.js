@@ -157,8 +157,8 @@ export function createRelayFlow({
 
     // Wallet-initiated disconnect (a terminate cleared the stored session):
     // auto-regenerate QR so user can reconnect.
-    // Hide the picker - we know the user just had a relay session, so the QR
-    // is the right thing to show, not a wallet picker on top of it.
+    // Hide the picker: the user just had a relay session, so the QR is what
+    // belongs on screen.
     ui.showDisconnectedUI();
     ui.hidePicker();
     ui.log('Regenerating QR code for reconnection...', 'info');
