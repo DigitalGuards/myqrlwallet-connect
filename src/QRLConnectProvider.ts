@@ -26,6 +26,8 @@ import {
   type ProviderEvents,
   type QRLConnectOptions,
   ConnectionStatus,
+  SESSION_NOT_RESTORABLE_MESSAGE,
+  SessionNotRestorableError,
 } from './types.js';
 
 /**
@@ -95,7 +97,6 @@ function requestedSwitchChainId(params: unknown[] | undefined): string {
   return canonicalChainId(request.chainId);
 }
 
-const SESSION_NOT_RESTORABLE_MESSAGE = 'This pairing can no longer be restored. Connect again.';
 const TRANSACTION_FIELDS = new Set(['from', 'to', 'value', 'gas', 'data', 'chainId']);
 const QRL_TRANSACTION_MAX_DATA_BYTES = 128 * 1024;
 const QRL_TRANSACTION_MAX_QUANTITY_HEX_DIGITS = 64;
@@ -281,6 +282,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   // channel once the stale ensureChannelJoined() promise settled.
   private requestGeneration = 0;
   private requestCancellationMessage = 'Connection changed while request was pending';
+  private requestCancelledAsNotRestorable = false;
   private lifecycleTransition: 'reset' | 'disconnect' | null = null;
   private pendingDisconnectReason: DisconnectReason | null = null;
   private disconnectInFlight: Promise<void> | null = null;
@@ -422,6 +424,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
         this.emit('connect', { chainId: this.connectionManager.getChainId() });
       }
 
+      if (status !== ConnectionStatus.DISCONNECTED) this.pendingDisconnectReason = null;
       if (status === ConnectionStatus.DISCONNECTED) {
         const reason = this.pendingDisconnectReason;
         this.pendingDisconnectReason = null;
@@ -458,9 +461,18 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
     this.connectionManager.on('session_not_restorable', () => {
       // The relay refused the stored pairing. Requests waiting on it can never
       // be answered. The disconnect event that follows carries the reason.
-      this.pendingDisconnectReason = 'session_not_restorable';
-      this.cancelAllRequests(new Error(SESSION_NOT_RESTORABLE_MESSAGE));
+      this.cancelAllRequests(new SessionNotRestorableError());
       this.clearAllInflight();
+      if (this.connectionManager.getStatus() === ConnectionStatus.DISCONNECTED) {
+        // No status change will follow, so the event goes out now.
+        this.emit('disconnect', {
+          code: 4900,
+          message: SESSION_NOT_RESTORABLE_MESSAGE,
+          reason: 'session_not_restorable',
+        });
+      } else {
+        this.pendingDisconnectReason = 'session_not_restorable';
+      }
     });
 
     this.connectionManager.on('session_terminated', () => {
@@ -560,6 +572,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   private cancelAllRequests(error: Error): void {
     this.requestGeneration++;
     this.requestCancellationMessage = error.message;
+    this.requestCancelledAsNotRestorable = error instanceof SessionNotRestorableError;
     for (const [, pending] of this.pendingRequests) pending.reject(error);
     this.pendingRequests.clear();
     for (const queued of this.restrictedRequestQueue) queued.reject(error);
@@ -567,9 +580,13 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   }
 
   private assertRequestGeneration(generation: number): void {
-    if (generation !== this.requestGeneration) {
-      throw new Error(this.requestCancellationMessage);
-    }
+    if (generation !== this.requestGeneration) throw this.cancellationError();
+  }
+
+  private cancellationError(): Error {
+    return this.requestCancelledAsNotRestorable
+      ? new SessionNotRestorableError()
+      : new Error(this.requestCancellationMessage);
   }
 
   private isCurrentChain(expected: string): boolean {
@@ -628,9 +645,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
     if (!isValidJsonRpcMethod(method)) {
       throw new Error('Invalid JSON-RPC method');
     }
-    if (this.lifecycleTransition) {
-      throw new Error(this.requestCancellationMessage);
-    }
+    if (this.lifecycleTransition) throw this.cancellationError();
 
     // Handle some methods locally
     if (method === 'qrl_chainId') {

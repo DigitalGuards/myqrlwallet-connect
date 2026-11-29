@@ -1914,6 +1914,33 @@ describe('ConnectionManager dApp key on every join of a channel', () => {
     await cm.disconnect();
   });
 
+  it('counts the channel as retired when the wallet closes it while disconnect() is closing it', async () => {
+    installBrowserStorage();
+    const { cm, socket } = await pairedManager();
+    socket.closeChannel.mockImplementation(() => {
+      // The wallet answered TERMINATE with its own close first: the relay tells
+      // this dApp, the manager tears the socket down, and its own close finds
+      // nothing left to close.
+      socket.emit('participants_changed', { event: 'close', clientType: 'wallet' });
+      return Promise.resolve(false);
+    });
+
+    await expect(cm.disconnect()).resolves.toBeUndefined();
+    expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+  });
+
+  it('counts the channel as retired when the wallet closes it while resetForNewChannel() is closing it', async () => {
+    installBrowserStorage();
+    const { cm, socket } = await pairedManager();
+    socket.closeChannel.mockImplementation(() => {
+      socket.emit('participants_changed', { event: 'close', clientType: 'wallet' });
+      return Promise.resolve(false);
+    });
+
+    await expect(cm.resetForNewChannel()).resolves.toBeUndefined();
+    await cm.disconnect();
+  });
+
   it('still reports a join failure that is not a key refusal as a failed retirement', async () => {
     const values = installBrowserStorage();
     values.set(STORAGE_KEY, storedSession());

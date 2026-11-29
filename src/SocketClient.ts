@@ -221,7 +221,12 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
             const reconnectErr = err instanceof Error ? err : new Error(String(err));
             this.settlePendingJoin(reconnectChannelId, { error: reconnectErr });
             logError('Socket', `Rejoin failed: ${reconnectErr.message}`);
-            this.emit('error', reconnectErr);
+            // A refusal on the key binding that answers a caller's own join
+            // reaches that caller as the rejection. Only an automatic rejoin
+            // has nobody else to tell.
+            if (!(isExplicitPendingJoin && reconnectErr instanceof RelayJoinRefusedError)) {
+              this.emit('error', reconnectErr);
+            }
           });
       }
     });

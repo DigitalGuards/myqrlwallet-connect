@@ -1082,7 +1082,10 @@ describe('QRLConnectProvider', () => {
       mockCM.emit('session_not_restorable');
       mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
 
-      await expect(promise).rejects.toThrow('This pairing can no longer be restored. Connect again.');
+      await expect(promise).rejects.toMatchObject({
+        code: 'session_not_restorable',
+        message: 'This pairing can no longer be restored. Connect again.',
+      });
       expect(disconnectSpy).toHaveBeenCalledWith({
         code: 4900,
         message: 'This pairing can no longer be restored. Connect again.',
@@ -1091,14 +1094,38 @@ describe('QRLConnectProvider', () => {
     });
 
     it('does not carry the reason over to a later, ordinary disconnect', () => {
+      mockCM.status = ConnectionStatus.RECONNECTING;
       const disconnectSpy = vi.fn();
       provider.on('disconnect', disconnectSpy);
 
       mockCM.emit('session_not_restorable');
       mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
+      expect(disconnectSpy).toHaveBeenCalledTimes(1);
       mockCM.emit('status_changed', ConnectionStatus.CONNECTING);
       mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
 
+      expect(disconnectSpy).toHaveBeenCalledTimes(2);
+      expect(disconnectSpy).toHaveBeenLastCalledWith({
+        code: 4900,
+        message: 'Disconnected from QRL Wallet',
+      });
+    });
+
+    it('emits the reason at once when the manager is already disconnected, and clears it', () => {
+      mockCM.status = ConnectionStatus.DISCONNECTED;
+      const disconnectSpy = vi.fn();
+      provider.on('disconnect', disconnectSpy);
+
+      mockCM.emit('session_not_restorable');
+      expect(disconnectSpy).toHaveBeenCalledTimes(1);
+      expect(disconnectSpy).toHaveBeenLastCalledWith({
+        code: 4900,
+        message: 'This pairing can no longer be restored. Connect again.',
+        reason: 'session_not_restorable',
+      });
+
+      mockCM.emit('status_changed', ConnectionStatus.CONNECTING);
+      mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
       expect(disconnectSpy).toHaveBeenLastCalledWith({
         code: 4900,
         message: 'Disconnected from QRL Wallet',

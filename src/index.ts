@@ -29,6 +29,7 @@ export {
   type QrlSignTypedDataParams,
   type QrlTypedDataPayload,
   ConnectionStatus,
+  SessionNotRestorableError,
   KeyExchangeMessageType,
   MessageType,
 } from './types.js';

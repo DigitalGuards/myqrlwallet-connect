@@ -33,12 +33,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   expires on the relay's own timer. If the relay was restarted and holds no key
   for the channel, the earlier record restores as before.
 
+- `disconnect()` and `newConnection()` could fail with "Unable to retire the
+  relay channel" on a session that had never been reloaded. When the wallet
+  answered the dApp's TERMINATE by closing the channel before the dApp's own
+  close reached the relay, the relay told the dApp the channel was closed and
+  the dApp's own close then found nothing to close. The channel was retired
+  all the same. A close that the relay itself reports during the retirement now
+  counts as retired.
+
 ### Added
 
 - The `disconnect` event carries an optional `reason`. `session_not_restorable`
   means the relay refused the stored pairing and the SDK dropped it; pair again
   with `getConnectionURI()` or `newConnection()`. Match on `reason`, never on
-  `message`. Requests that were waiting fail with the same message.
+  `message`. Requests that were waiting reject with
+  `SessionNotRestorableError`, whose `code` is `session_not_restorable`.
 - `RelayJoinRefusedError`, with `code` set to `dapp_key_required` or
   `dapp_key_mismatch`, is what `SocketClient.joinChannel()` rejects with when
   the relay refuses a dApp join on the key binding. The relay answers with text

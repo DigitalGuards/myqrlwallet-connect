@@ -72,7 +72,11 @@ const lockManager = {
     const killed = new Promise((resolve) => {
       kill = resolve;
     });
-    heldLocks.set(name, kill);
+    // A browser frees the lock as the page dies, before anything else runs.
+    heldLocks.set(name, () => {
+      heldLocks.delete(name);
+      kill();
+    });
     return Promise.race([Promise.resolve(callback({ name, mode: 'exclusive' })), killed]).finally(
       () => {
         heldLocks.delete(name);
@@ -291,9 +295,6 @@ async function pairedSession({ closeOnTerminate = true, terminateDelayMs = 0 } =
 
 async function reload(old, storageKey) {
   killTab(old);
-  // The relay notices the closed socket asynchronously, as it does for a page
-  // that was navigated away from.
-  await sleep(150);
   const next = newDapp(storageKey, { autoReconnect: true });
   return next;
 }
@@ -450,6 +451,32 @@ scenario(
 );
 
 scenario(
+  'no reload: disconnect() when the wallet closes the channel before the dApp close_channel arrives',
+  async () => {
+    for (const delayMs of [50, 150, 400]) {
+      await restartRelay();
+      const { dapp, wallet } = await pairedSession({ closeOnTerminate: true });
+      // A dApp whose close_channel is late on the wire (busy or throttled page).
+      const socket = dapp.connectionManager.socketClient.socket;
+      const emit = socket.emit.bind(socket);
+      socket.emit = (event, ...args) => {
+        if (event !== 'close_channel') return emit(event, ...args);
+        setTimeout(() => {
+          emit(event, ...args);
+        }, delayMs);
+        return socket;
+      };
+      await dapp.disconnect().catch((err) => {
+        throw new Error(`close_channel delayed ${delayMs} ms: disconnect() failed: ${err.message}`);
+      });
+      assert.equal(dapp.hasStoredSession(), false);
+      assert.equal(await walletSeesTombstone(wallet), true, 'relay channel must be tombstoned');
+      wallet.close();
+    }
+  }
+);
+
+scenario(
   'no reload: disconnect() without any refused request, 8 tries, wallet closes on TERMINATE',
   async () => {
     for (let attempt = 1; attempt <= 8; attempt++) {
@@ -521,6 +548,42 @@ scenario(
     assert.equal(restored.hasStoredSession(), false);
     const uri = await restored.newConnection();
     assert.match(uri, /^qrlconnect:\/\/\?q=/);
+    wallet.close();
+  }
+);
+
+scenario(
+  'earlier-version record: a request waiting on the restore rejects with the coded error',
+  async () => {
+    const { dapp, wallet, storageKey } = await pairedSession();
+    downgradeStoredRecord(storageKey);
+    const restored = await reload(dapp, storageKey);
+    await assert.rejects(
+      restored.request({
+        method: 'qrl_sendTransaction',
+        params: [{ from: WALLET_ADDRESS, to: OTHER_ADDRESS, value: '0x1' }],
+      }),
+      { code: LEGACY_REASON }
+    );
+    wallet.close();
+  }
+);
+
+scenario(
+  'earlier-version record, newConnection() then disconnect(): no stale reason on the later event',
+  async () => {
+    const { dapp, wallet, storageKey } = await pairedSession();
+    downgradeStoredRecord(storageKey);
+    killTab(dapp);
+    await sleep(150);
+    const restored = newDapp(storageKey, { autoReconnect: false });
+    await restored.newConnection();
+    await restored.disconnect();
+    assert.equal(
+      restored.events.disconnect.some((event) => event.reason !== undefined),
+      false,
+      'no disconnect event may carry a reason here'
+    );
     wallet.close();
   }
 );

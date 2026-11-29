@@ -124,6 +124,23 @@ export interface LateResponse {
  */
 export type DisconnectReason = 'session_not_restorable';
 
+/** Shown to the user when the stored pairing was dropped. */
+export const SESSION_NOT_RESTORABLE_MESSAGE =
+  'This pairing can no longer be restored. Connect again.';
+
+/**
+ * Rejects the requests that were waiting on a pairing the SDK just dropped
+ * (see `DisconnectReason`). Match on `code`.
+ */
+export class SessionNotRestorableError extends Error {
+  readonly code = 'session_not_restorable' satisfies DisconnectReason;
+
+  constructor() {
+    super(SESSION_NOT_RESTORABLE_MESSAGE);
+    this.name = 'SessionNotRestorableError';
+  }
+}
+
 export interface ProviderEvents {
   connect: (info: { chainId: string }) => void;
   disconnect: (error: { code: number; message: string; reason?: DisconnectReason }) => void;
