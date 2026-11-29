@@ -2,6 +2,7 @@ import { describe, it, expect, assert, vi, beforeEach, afterEach } from 'vitest'
 import EventEmitter from 'eventemitter3';
 import { ConnectionStatus, KeyExchangeMessageType } from '../src/types.js';
 import type { KeyExchange } from '../src/KeyExchange.js';
+import type { JoinResult } from '../src/SocketClient.js';
 import * as qrUri from '../src/utils/qrUri.js';
 import { at } from './helpers.js';
 import { malformed } from './helpers/malformed.js';
@@ -159,7 +160,7 @@ class MockSocketClient extends EventEmitter {
   connect = vi.fn(() => {
     this.connected = true;
   });
-  joinChannel = vi.fn((channelId: string) => {
+  joinChannel = vi.fn((channelId: string): Promise<JoinResult> => {
     if (nextJoinError) {
       const error = nextJoinError;
       nextJoinError = null;
@@ -2152,8 +2153,8 @@ describe('ConnectionManager retirement needs ownership, and a pairing keeps its 
   });
 
   function deferredJoin() {
-    let settle!: (outcome: { error: Error } | { result: unknown }) => void;
-    const promise = new Promise<unknown>((resolve, reject) => {
+    let settle!: (outcome: { error: Error } | { result: JoinResult }) => void;
+    const promise = new Promise<JoinResult>((resolve, reject) => {
       settle = (outcome) => {
         if ('error' in outcome) reject(outcome.error);
         else resolve(outcome.result);
