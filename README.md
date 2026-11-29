@@ -152,7 +152,7 @@ The main class. Creates a connection manager and EIP-1193 provider.
 | Event             | Payload             | Description                                      |
 | ----------------- | ------------------- | ------------------------------------------------ |
 | `connect`         | `{ chainId }`       | Wallet connected                                 |
-| `disconnect`      | `{ code, message }` | Wallet disconnected                              |
+| `disconnect`      | `{ code, message, reason? }` | Wallet disconnected (see `reason` below)  |
 | `accountsChanged` | `string[]`          | Account list changed                             |
 | `chainChanged`    | `string`            | Chain switched                                   |
 | `statusChanged`   | `ConnectionStatus`  | Intermediate lifecycle states (see values below) |
@@ -283,6 +283,14 @@ gives one browser tab ownership of the persisted key and AEAD counters. A
 second tab cannot restore or use that stream. Browsers without Web Locks use a
 memory-only session and require a fresh pairing after reload.
 
+The record also holds the dApp's ML-KEM public key for the channel. The relay
+requires every dApp join of a channel to present that key, so a restored
+session, `disconnect()`, `newConnection()` and the automatic rejoin all send it.
+A session stored by a version before 5.2.2 has no key. If the relay refuses it
+for that reason, the SDK drops it locally, emits `disconnect` with
+`reason: 'session_not_restorable'`, and is ready for `getConnectionURI()` or
+`newConnection()`. Branch on `reason`; the message text is for display only.
+
 Malformed handshake frames and ambiguous relay acknowledgements retire the
 affected pairing. A fresh QR starts a new key, channel, and request generation;
 pending work from the prior wallet is rejected locally, and the old relay
@@ -301,6 +309,7 @@ Recommended lifecycle:
 - Use `newConnection()` when the user explicitly wants to pair a different wallet
 - Use `statusChanged` for UI state transitions instead of relying on internals
 - On a `disconnect` event, check `hasStoredSession()`: if a session is still stored the wallet is merely unreachable (revived by any request); only re-pair when it is gone
+- A `disconnect` event with `reason: 'session_not_restorable'` means the stored pairing was dropped; show the connect UI and pair again
 
 ## How the relay works
 

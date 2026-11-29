@@ -7,6 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.2.2] - 2026-11-29
+
+### Fixed
+
+- A paired session could not be restored after a page reload or a browser
+  restart. The relay binds the dApp's ML-KEM public key to a channel and
+  requires every later dApp join of that channel to present it. The SDK sent
+  the key only for the pairing made in the current page, so a session rebuilt
+  from storage rejoined without it and the relay refused: the dApp showed the
+  wallet as offline, requests failed with "Not connected to QRL Wallet", and
+  `disconnect()` failed with "Unable to retire the relay channel". The stored
+  session now carries the key, and every dApp join of a channel presents that
+  channel's key: the first join, the restore, the join that retires the
+  channel in `disconnect()` and `newConnection()`, and the automatic rejoin
+  after a socket reconnect. The record stays version 5. Records written by
+  earlier versions still load, and a key that is present must be a canonical
+  ML-KEM-768 public key.
+- A session stored by an earlier version has no key. When the relay still holds
+  a key for its channel, the relay refuses the join and the session cannot be
+  restored. The SDK now drops that session locally, ends in the disconnected
+  state, and `newConnection()` and `getConnectionURI()` work at once.
+  `disconnect()` and `newConnection()` on such a session end without an error,
+  because the relay channel can no longer be joined from this browser and
+  expires on the relay's own timer. If the relay was restarted and holds no key
+  for the channel, the earlier record restores as before.
+
+### Added
+
+- The `disconnect` event carries an optional `reason`. `session_not_restorable`
+  means the relay refused the stored pairing and the SDK dropped it; pair again
+  with `getConnectionURI()` or `newConnection()`. Match on `reason`, never on
+  `message`. Requests that were waiting fail with the same message.
+- `RelayJoinRefusedError`, with `code` set to `dapp_key_required` or
+  `dapp_key_mismatch`, is what `SocketClient.joinChannel()` rejects with when
+  the relay refuses a dApp join on the key binding. The relay answers with text
+  only, so the SDK recognises the two messages in one place.
+- `SocketClient.setChannelPublicKey(channelId, key)` and
+  `getChannelPublicKey(channelId)`. `setPublicKey()` keeps working and applies
+  to a channel that has no key of its own.
+- `test-e2e-restore.mjs` (`npm run test:e2e:restore`) builds new SDK instances
+  from shared storage and Web Locks against a real relay build, and refuses to
+  run against a relay that does not enforce the key binding.
+- The example dApp shows "This pairing can no longer be restored. Connect
+  again." and the wallet picker for that reason, without a page reload.
+
+No protocol, message format or parity vector changes.
+
 ## [5.2.1] - 2026-11-18
 
 ### Fixed

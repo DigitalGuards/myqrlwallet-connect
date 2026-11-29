@@ -489,7 +489,20 @@ qrl.on('connect', ({ chainId }) => {
   void authorizeRelayAccount();
 });
 
-qrl.on('disconnect', async ({ code, message }) => {
+qrl.on('disconnect', async ({ code, message, reason }) => {
+  if (reason === 'session_not_restorable') {
+    // The relay refused the stored pairing and the SDK already dropped it.
+    // Nothing is left to retire: show the picker so the user can pair again
+    // without reloading the page.
+    log(message, 'info');
+    updateStatus(ConnectionStatus.DISCONNECTED);
+    if (activeProvider !== qrl) return;
+    userDisconnected = false;
+    showDisconnectedUI();
+    setStatus('yellow', message);
+    return;
+  }
+
   log(`Wallet disconnected: ${message} (${code})`, 'error');
   updateStatus(ConnectionStatus.DISCONNECTED);
 
