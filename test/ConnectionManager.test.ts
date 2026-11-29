@@ -50,6 +50,11 @@ function fakeLockManager(): MockLockManager {
         _options: LockOptions,
         callback: (lock: Lock | null) => T | PromiseLike<T>
       ): Promise<T> => {
+        // A browser runs the callback on a later task, never inside request(),
+        // and frees the lock only when the callback's promise has settled.
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
         if (held) return callback(null);
         held = true;
         try {
@@ -1285,9 +1290,11 @@ describe('ConnectionManager desync teardown', () => {
     });
 
     const staleReconnect = cm.reconnect();
-    await cm.resetForNewChannel();
-    const freshUri = cm.getConnectionURI();
+    // The reset waits for the lock answer before it retires anything.
+    const reset = cm.resetForNewChannel();
     const dispatch = locks.dispatch();
+    await reset;
+    const freshUri = cm.getConnectionURI();
 
     await expect(staleReconnect).resolves.toBe(false);
     await expect(freshUri).resolves.toMatch(/^qrlconnect:/);
@@ -1805,16 +1812,19 @@ describe('ConnectionManager dApp key on every join of a channel', () => {
     await cm.disconnect();
   });
 
-  it('hands a stored key to the socket client before any join of the restored channel', async () => {
-    const values = installBrowserStorage();
+  it('hands a stored key to the socket client only after the tab owns the session', async () => {
+    const values = installBrowserStorage({ lockManager: fakeLockManager() });
     values.set(STORAGE_KEY, storedSessionWithKey(DAPP_KEY));
 
     const cm = new ConnectionManager({
       dappMetadata: { name: 'Keyed restore', url: 'https://keyed.invalid' },
     });
 
+    // Constructing a manager must not arm a join that could retire a channel
+    // another tab owns.
+    expect(latestMockSocket.setChannelPublicKey).not.toHaveBeenCalled();
+    await cm.reconnect();
     expect(latestMockSocket.setChannelPublicKey).toHaveBeenCalledWith(STORED_CHANNEL, DAPP_KEY);
-    expect(latestMockSocket.joinChannel).not.toHaveBeenCalled();
     await cm.disconnect();
   });
 
@@ -1831,15 +1841,18 @@ describe('ConnectionManager dApp key on every join of a channel', () => {
     await cm.disconnect();
   });
 
-  it('treats a stored key that is not a canonical ML-KEM public key as a corrupt record', async () => {
+  it('treats a stored key that is not a canonical ML-KEM public key as absent', async () => {
     for (const badKey of ['AA==', 7, null, `${DAPP_KEY}AAAA`, '!!!']) {
-      const values = installBrowserStorage();
+      const values = installBrowserStorage({ lockManager: fakeLockManager() });
       values.set(STORAGE_KEY, storedSessionWithKey(badKey));
       const cm = new ConnectionManager({
-        dappMetadata: { name: 'Corrupt key', url: 'https://corrupt-key.invalid' },
+        dappMetadata: { name: 'Invalid key', url: 'https://invalid-key.invalid' },
       });
-      expect(cm.hasStoredSession()).toBe(false);
-      expect(values.has(STORAGE_KEY)).toBe(false);
+      // The record is not corrupt and no constructor deletes it.
+      expect(cm.hasStoredSession()).toBe(true);
+      expect(values.has(STORAGE_KEY)).toBe(true);
+      await cm.reconnect();
+      expect(latestMockSocket.setChannelPublicKey).not.toHaveBeenCalled();
       await cm.disconnect();
     }
   });
@@ -1981,10 +1994,15 @@ describe('ConnectionManager ownership, typed reasons and retirement', () => {
     const second = new ConnectionManager(dapp('Second'));
     const secondSocket = latestMockSocket;
     const secondStatuses = vi.fn();
+    const secondReasons = vi.fn();
     second.on('status_changed', secondStatuses);
+    second.on('disconnect_reason', secondReasons);
     await expect(second.reconnect()).resolves.toBe(false);
-    // The tab was DISCONNECTED all along; it still hears the new reason.
-    expect(secondStatuses).toHaveBeenLastCalledWith(ConnectionStatus.DISCONNECTED);
+    // The tab was DISCONNECTED all along: the status does not repeat, and the
+    // new reason arrives through its own signal.
+    expect(secondStatuses).not.toHaveBeenCalled();
+    expect(secondReasons).toHaveBeenCalledTimes(1);
+    expect(secondReasons).toHaveBeenCalledWith('owned_by_another_tab');
     expect(second.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
     expect(second.getDisconnectReason()).toBe('owned_by_another_tab');
 
@@ -2003,9 +2021,9 @@ describe('ConnectionManager ownership, typed reasons and retirement', () => {
   });
 
   it('reports wallet_away when the reconnect probe runs out, and when the relay is unreachable', async () => {
-    vi.useFakeTimers();
     installBrowserStorage();
     const { cm, socket } = await pairedManager();
+    vi.useFakeTimers();
     socket.emit('reconnected', {
       bufferedMessages: [],
       channelPublicKey: null,
@@ -2114,5 +2132,158 @@ describe('ConnectionManager ownership, typed reasons and retirement', () => {
     expect(droppedSocket.joinChannel).not.toHaveBeenCalled();
     expect(latestMockSocket.joinChannel).not.toHaveBeenCalled();
     expect(droppedSocket.disconnect).toHaveBeenCalled();
+  });
+});
+
+describe('ConnectionManager retirement needs ownership, and a pairing keeps its lock', () => {
+  const dapp = (name: string) => ({
+    dappMetadata: { name, url: 'https://review.invalid' },
+  });
+  const refusal = () =>
+    new RelayJoinRefusedError('dapp_key_required', 'dApp public key required for this channel');
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    nextJoinError = null;
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function deferredJoin() {
+    let settle!: (outcome: { error: Error } | { result: unknown }) => void;
+    const promise = new Promise<unknown>((resolve, reject) => {
+      settle = (outcome) => {
+        if ('error' in outcome) reject(outcome.error);
+        else resolve(outcome.result);
+      };
+    });
+    return { promise, settle };
+  }
+
+  it('a second tab that calls disconnect() or resetForNewChannel() at once cannot retire the owner channel', async () => {
+    const values = installBrowserStorage({ lockManager: fakeLockManager() });
+    values.set(STORAGE_KEY, storedSessionWithKey(DAPP_KEY));
+    const owner = new ConnectionManager(dapp('Owner'));
+    const ownerSocket = latestMockSocket;
+    await expect(owner.reconnect()).resolves.toBe(true);
+    // The owner's socket is out of the channel (backgrounded), so the relay
+    // would accept a join for the right key from anyone.
+    ownerSocket.channelId = null;
+    ownerSocket.connected = false;
+    const recordBefore = values.get(STORAGE_KEY);
+
+    const second = new ConnectionManager(dapp('Second'));
+    const secondSocket = latestMockSocket;
+    const disconnect = second.disconnect();
+    await expect(disconnect).rejects.toMatchObject({ code: 'owned_by_another_tab' });
+    const reset = new ConnectionManager(dapp('Third'));
+    const thirdSocket = latestMockSocket;
+    await expect(reset.resetForNewChannel()).rejects.toMatchObject({
+      code: 'owned_by_another_tab',
+    });
+
+    expect(values.get(STORAGE_KEY)).toBe(recordBefore);
+    for (const socket of [secondSocket, thirdSocket]) {
+      expect(socket.joinChannel).not.toHaveBeenCalled();
+      expect(socket.closeChannel).not.toHaveBeenCalled();
+      expect(socket.setChannelPublicKey).not.toHaveBeenCalled();
+    }
+  });
+
+  it('a single tab that disconnects at load wins the lock, retires for real and owns nothing afterwards', async () => {
+    const values = installBrowserStorage({ lockManager: fakeLockManager() });
+    values.set(STORAGE_KEY, storedSessionWithKey(DAPP_KEY));
+    const cm = new ConnectionManager(dapp('Single'));
+    const socket = latestMockSocket;
+
+    await expect(cm.disconnect()).resolves.toBeUndefined();
+
+    expect(socket.setChannelPublicKey).toHaveBeenCalledWith(STORED_CHANNEL, DAPP_KEY);
+    expect(socket.joinChannel).toHaveBeenCalledWith(STORED_CHANNEL);
+    expect(socket.closeChannel).toHaveBeenCalledOnce();
+    expect(values.has(STORAGE_KEY)).toBe(false);
+    await expect(new ConnectionManager(dapp('After')).getConnectionURI()).resolves.toMatch(
+      /^qrlconnect:/
+    );
+  });
+
+  it.each([
+    ['refused', () => ({ error: refusal() })],
+    ['terminated', () => ({ result: { bufferedMessages: [], channelPublicKey: null, participants: [], terminated: true } })],
+  ] as const)(
+    'Connect while a cold restore join is pending and then %s: a URI comes back with the lock held and the first persist works',
+    async (_name, outcome) => {
+      const values = installBrowserStorage({ lockManager: fakeLockManager() });
+      values.set(STORAGE_KEY, storedSession());
+      const cm = new ConnectionManager(dapp('Connect during restore'));
+      const restoreSocket = latestMockSocket;
+      const pending = deferredJoin();
+      restoreSocket.joinChannel.mockImplementation(() => pending.promise);
+      const restore = cm.reconnect();
+      await vi.waitFor(() => {
+        expect(restoreSocket.joinChannel).toHaveBeenCalled();
+      });
+
+      const uri = cm.getConnectionURI();
+      await vi.waitFor(() => {
+        expect(restoreSocket.joinChannel.mock.calls.length).toBeGreaterThan(1);
+      });
+      pending.settle(outcome());
+
+      await expect(uri).resolves.toMatch(/^qrlconnect:/);
+      await restore;
+      const freshKex = latestMockKex;
+      freshKex.exchanged = true;
+      freshKex.exportPersisted.mockResolvedValue(PERSISTED_KEX);
+      // The first persist of the new pairing needs the lock.
+      await expect(cm.authorizeAccounts([ADDRESS_A])).resolves.toEqual([ADDRESS_A]);
+      expect(values.has(STORAGE_KEY)).toBe(true);
+      await cm.disconnect();
+    }
+  );
+
+  it('a refused restore followed at once by getConnectionURI() pairs without waiting', async () => {
+    const values = installBrowserStorage({ lockManager: fakeLockManager() });
+    values.set(STORAGE_KEY, storedSession());
+    const cm = new ConnectionManager(dapp('Zero wait'));
+    nextJoinError = refusal();
+
+    const restore = cm.reconnect();
+    const uri = cm.getConnectionURI();
+
+    await expect(uri).resolves.toMatch(/^qrlconnect:/);
+    await restore;
+    latestMockKex.exchanged = true;
+    latestMockKex.exportPersisted.mockResolvedValue(PERSISTED_KEX);
+    await expect(cm.authorizeAccounts([ADDRESS_A])).resolves.toEqual([ADDRESS_A]);
+    expect(values.has(STORAGE_KEY)).toBe(true);
+    await cm.disconnect();
+  });
+
+  it('a tab constructed before another tab paired cannot clear that record', async () => {
+    const values = installBrowserStorage({ lockManager: fakeLockManager() });
+    const early = new ConnectionManager(dapp('Early tab'));
+    const earlySocket = latestMockSocket;
+    const owner = new ConnectionManager(dapp('Owner'));
+    await owner.getConnectionURI();
+    latestMockKex.exchanged = true;
+    latestMockKex.exportPersisted.mockResolvedValue({
+      ...PERSISTED_KEX,
+      cid: 'ERERERERQRGBEREREREREQ==',
+    });
+    await owner.authorizeAccounts([ADDRESS_A]);
+    const recordBefore = values.get(STORAGE_KEY);
+    expect(recordBefore).toBeDefined();
+
+    await expect(early.resetForNewChannel()).rejects.toMatchObject({
+      code: 'owned_by_another_tab',
+    });
+    expect(values.get(STORAGE_KEY)).toBe(recordBefore);
+    await expect(early.disconnect()).resolves.toBeUndefined();
+    expect(values.get(STORAGE_KEY)).toBe(recordBefore);
+    expect(earlySocket.closeChannel).not.toHaveBeenCalled();
+    expect(owner.getStatus()).toBe(ConnectionStatus.WAITING);
   });
 });

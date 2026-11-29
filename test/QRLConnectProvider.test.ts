@@ -1183,6 +1183,25 @@ describe('QRLConnectProvider', () => {
     });
   });
 
+  describe('reason that becomes known in a tab that is already disconnected', () => {
+    it('emits one disconnect event with the reason and no statusChanged', () => {
+      const disconnectSpy = vi.fn<ProviderEvents['disconnect']>();
+      const statusSpy = vi.fn();
+      provider.on('disconnect', disconnectSpy);
+      provider.on('statusChanged', statusSpy);
+
+      mockCM.emit('disconnect_reason', 'owned_by_another_tab');
+
+      expect(statusSpy).not.toHaveBeenCalled();
+      expect(disconnectSpy).toHaveBeenCalledTimes(1);
+      expect(disconnectSpy).toHaveBeenCalledWith({
+        code: 4900,
+        message: 'This site is paired in another tab.',
+        reason: 'owned_by_another_tab',
+      });
+    });
+  });
+
   describe('resume listeners of a dropped session', () => {
     class FakeWindow extends EventTarget {}
     class FakeDocument extends EventTarget {
@@ -1192,6 +1211,25 @@ describe('QRLConnectProvider', () => {
     afterEach(() => {
       vi.useRealTimers();
       vi.unstubAllGlobals();
+    });
+
+    it('arms the listeners after the URI is issued when a refusal fired during the call', async () => {
+      vi.useFakeTimers();
+      const win = new FakeWindow();
+      vi.stubGlobal('window', win);
+      vi.stubGlobal('document', new FakeDocument());
+      const armed = new QRLConnectProvider(defaultOptions);
+      const manager = latestMockCM;
+      manager.getConnectionURI.mockImplementationOnce(() => {
+        manager.emit('session_not_restorable');
+        return Promise.resolve('qrlconnect://?q=fresh');
+      });
+
+      await expect(armed.getConnectionURI()).resolves.toBe('qrlconnect://?q=fresh');
+      win.dispatchEvent(new Event('online'));
+      vi.advanceTimersByTime(400);
+
+      expect(manager.resume).toHaveBeenCalledTimes(1);
     });
 
     it('stops reacting to focus, online and pageshow once the manager drops the session', () => {

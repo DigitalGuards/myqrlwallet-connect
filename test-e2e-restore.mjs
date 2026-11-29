@@ -65,32 +65,47 @@ globalThis.localStorage = {
 };
 
 const heldLocks = new Map();
-const lockManager = {
-  request(name, options, callback) {
-    if (options.ifAvailable && heldLocks.has(name)) return Promise.resolve(callback(null));
-    let kill;
-    const killed = new Promise((resolve) => {
-      kill = resolve;
-    });
-    // A browser frees the lock as the page dies, before anything else runs.
-    heldLocks.set(name, () => {
-      heldLocks.delete(name);
-      kill();
-    });
-    return Promise.race([Promise.resolve(callback({ name, mode: 'exclusive' })), killed]).finally(
-      () => {
-        heldLocks.delete(name);
+
+/**
+ * One lock manager per tab, all sharing the origin-wide lock table. The
+ * callback runs on a later task, a released lock is free only once the request
+ * promise has settled, and a killed tab frees only its own locks.
+ */
+function lockManagerFor(tab) {
+  return {
+    async request(name, options, callback) {
+      await sleep(0);
+      if (options.ifAvailable && heldLocks.has(name)) return callback(null);
+      let kill;
+      const killed = new Promise((resolve) => {
+        kill = resolve;
+      });
+      const entry = {
+        tab,
+        kill: () => {
+          if (heldLocks.get(name) === entry) heldLocks.delete(name);
+          kill();
+        },
+      };
+      heldLocks.set(name, entry);
+      try {
+        return await Promise.race([Promise.resolve(callback({ name, mode: 'exclusive' })), killed]);
+      } finally {
+        if (heldLocks.get(name) === entry) heldLocks.delete(name);
       }
-    );
-  },
-};
-Object.defineProperty(globalThis.navigator, 'locks', { value: lockManager, configurable: true });
+    },
+  };
+}
+
+let tabCounter = 0;
 
 /** A browser drops a tab's socket and its Web Locks when the page goes away. */
 function killTab(provider) {
   const socket = provider.connectionManager.socketClient.socket;
   if (socket) socket.disconnect();
-  for (const kill of [...heldLocks.values()]) kill();
+  for (const entry of [...heldLocks.values()]) {
+    if (entry.tab === provider.tabId) entry.kill();
+  }
 }
 
 // ── Relay ───────────────────────────────────────────────────────
@@ -180,8 +195,8 @@ class Wallet {
     this.chain = Promise.resolve();
   }
 
-  async pair(dapp) {
-    const uri = await dapp.getConnectionURI();
+  async pair(dapp, issuedUri) {
+    const uri = issuedUri ?? (await dapp.getConnectionURI());
     const { cid, capability } = await parseConnectionURI(uri);
     this.channelId = dapp.getChannelId();
     this.socket = await rawSocket();
@@ -258,6 +273,11 @@ class Wallet {
 let scenarioCounter = 0;
 
 function newDapp(storageKey, { autoReconnect = false } = {}) {
+  const tab = ++tabCounter;
+  Object.defineProperty(globalThis.navigator, 'locks', {
+    value: lockManagerFor(tab),
+    configurable: true,
+  });
   const dapp = new QRLConnect({
     dappMetadata: { name: 'Restore harness', url: 'http://localhost/restore' },
     relayUrl: RELAY_URL,
@@ -272,6 +292,7 @@ function newDapp(storageKey, { autoReconnect = false } = {}) {
     if (payload.type === 'error') events.errors.push(payload.data);
   });
   dapp.events = events;
+  dapp.tabId = tab;
   dapp.once_connected = new Promise((resolve) => {
     if (dapp.getStatus() === ConnectionStatus.CONNECTED) resolve();
     dapp.on('statusChanged', (status) => {
@@ -282,8 +303,11 @@ function newDapp(storageKey, { autoReconnect = false } = {}) {
 }
 
 /** Pair a dApp with a wallet and authorize the account, so a session is persisted. */
-async function pairedSession({ closeOnTerminate = true, terminateDelayMs = 0 } = {}) {
-  const storageKey = `harness:${++scenarioCounter}`;
+async function pairedSession({
+  closeOnTerminate = true,
+  terminateDelayMs = 0,
+  storageKey = `harness:${++scenarioCounter}`,
+} = {}) {
   const dapp = newDapp(storageKey);
   const wallet = new Wallet({ closeOnTerminate, terminateDelayMs });
   await wallet.pair(dapp);
@@ -576,7 +600,10 @@ scenario(
     assert.equal(restored.events.disconnect[0].reason, LEGACY_REASON);
     assert.equal(restored.getStatus(), ConnectionStatus.DISCONNECTED);
     assert.equal(restored.hasStoredSession(), false);
-    assert.equal(heldLocks.size, 0, 'the Web Lock is released with the dropped session');
+    await waitFor(
+      () => heldLocks.size === 0,
+      'the Web Lock to be released with the dropped session'
+    );
     const uri = await restored.newConnection();
     assert.match(uri, /^qrlconnect:\/\/\?q=/);
     wallet.close();
@@ -649,6 +676,72 @@ scenario(
     );
     assert.equal(restored.hasStoredSession(), true);
     assert.equal(restored.events.disconnect.length, 0);
+  }
+);
+
+for (const connect of ['getConnectionURI', 'newConnection']) {
+  scenario(
+    `earlier-version record: ${connect}() while the restore join is pending, then a request on the new pairing`,
+    async () => {
+      const { dapp, wallet, storageKey } = await pairedSession();
+      downgradeStoredRecord(storageKey);
+      killTab(dapp);
+      const restored = newDapp(storageKey, { autoReconnect: true });
+      const uri = await restored[connect]();
+      const fresh = new Wallet({ closeOnTerminate: true });
+      await fresh.pair(restored, uri);
+      assert.deepEqual(await restored.request({ method: 'qrl_requestAccounts' }), [WALLET_ADDRESS]);
+      const hash = await restored.request({
+        method: 'qrl_sendTransaction',
+        params: [{ from: WALLET_ADDRESS, to: OTHER_ADDRESS, value: '0x1' }],
+      });
+      assert.equal(hash, TX_HASH);
+      assert.equal(restored.hasStoredSession(), true);
+      wallet.close();
+      fresh.close();
+    }
+  );
+}
+
+scenario(
+  'two tabs: a second tab that disconnects or resets at once cannot retire an owner whose socket is out of the channel',
+  async () => {
+    const { dapp, wallet, storageKey } = await pairedSession();
+    dapp.connectionManager.socketClient.socket.emit('leave_channel', {
+      channelId: dapp.getChannelId(),
+    });
+    await sleep(100);
+    const recordBefore = storageMap.get(storageKey);
+
+    const second = newDapp(storageKey, { autoReconnect: true });
+    await assert.rejects(second.disconnect(), { code: 'owned_by_another_tab' });
+    const third = newDapp(storageKey, { autoReconnect: false });
+    await assert.rejects(third.newConnection(), { code: 'owned_by_another_tab' });
+
+    assert.equal(storageMap.get(storageKey), recordBefore, 'the owner record is untouched');
+    assert.equal(await walletSeesTombstone(wallet), false, 'the owner channel is not tombstoned');
+    wallet.close();
+  }
+);
+
+scenario(
+  'two tabs: a tab constructed before the other paired cannot clear that record',
+  async () => {
+    const storageKey = `harness:early:${++scenarioCounter}`;
+    const early = newDapp(storageKey);
+    const { dapp, wallet } = await pairedSession({ storageKey });
+    const recordBefore = storageMap.get(storageKey);
+
+    await assert.rejects(early.newConnection(), { code: 'owned_by_another_tab' });
+    assert.equal(storageMap.get(storageKey), recordBefore);
+    await early.disconnect();
+    assert.equal(storageMap.get(storageKey), recordBefore);
+    const hash = await dapp.request({
+      method: 'qrl_sendTransaction',
+      params: [{ from: WALLET_ADDRESS, to: OTHER_ADDRESS, value: '0x1' }],
+    });
+    assert.equal(hash, TX_HASH);
+    wallet.close();
   }
 );
 
