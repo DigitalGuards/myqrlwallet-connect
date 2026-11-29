@@ -39,6 +39,32 @@ function parseParticipants(value: unknown, expectedPeerType: 'dapp' | 'wallet'):
   return Array<string>(value.length).fill(expectedPeerType);
 }
 
+export type RelayJoinRefusalCode = 'dapp_key_required' | 'dapp_key_mismatch';
+
+/**
+ * The relay refused a dApp join because of the dApp key bound to the channel:
+ * the join omitted the key, or presented a different one. The relay answers
+ * these two cases with text only, so they are recognised in classifyJoinRefusal
+ * and nowhere else; callers match on `code`.
+ */
+export class RelayJoinRefusedError extends Error {
+  readonly code: RelayJoinRefusalCode;
+
+  constructor(code: RelayJoinRefusalCode, message: string) {
+    super(message);
+    this.name = 'RelayJoinRefusedError';
+    this.code = code;
+  }
+}
+
+function classifyJoinRefusal(relayError: string): RelayJoinRefusalCode | null {
+  if (relayError === 'dApp public key required for this channel') return 'dapp_key_required';
+  if (relayError === 'Channel is already bound to a different dApp public key') {
+    return 'dapp_key_mismatch';
+  }
+  return null;
+}
+
 interface SocketClientEvents {
   message: (data: unknown) => void;
   connected: () => void;
@@ -85,9 +111,13 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
   private relayUrl: string;
   private channelId: string | null = null;
   private clientType: 'dapp' | 'wallet';
-  // The dApp's own PK (base64) that must be uploaded with every join
-  // attempt so the relay can bind it to the channel. Wallet-side leaves
-  // this undefined.
+  // The dApp's own PK (base64) per channel. The relay binds the first key a
+  // channel sees and requires it on every later dApp join of that channel, so
+  // the key belongs to the channel and travels with its id. Wallet-side
+  // leaves this empty.
+  private channelPublicKeys = new Map<string, string>();
+  // Fallback for callers of setPublicKey(): applies to a channel that has no
+  // key of its own.
   private publicKeyBase64: string | null = null;
   private seq = 0;
   private pendingJoin: {
@@ -110,17 +140,35 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
     this.clientType = clientType;
   }
 
-  /**
-   * dApp-only: stash the PK so it gets uploaded on every join_channel
-   * attempt (including auto-rejoins after reconnect).
-   */
-  setPublicKey(publicKeyBase64: string): void {
-    if (this.clientType !== 'dapp') {
-      throw new Error('SocketClient.setPublicKey is only valid for dApp clients');
+  private static assertDappKey(clientType: 'dapp' | 'wallet', publicKeyBase64: string): void {
+    if (clientType !== 'dapp') {
+      throw new Error('SocketClient public keys are only valid for dApp clients');
     }
     if (!isCanonicalBase64OfLength(publicKeyBase64, ML_KEM_768_PK_LEN)) {
       throw new Error(`SocketClient public key must be ${ML_KEM_768_PK_LEN} bytes`);
     }
+  }
+
+  /**
+   * dApp-only: register the PK of one channel. It is uploaded on every
+   * join_channel of that channel (explicit joins and auto-rejoins after a
+   * reconnect) and on no other channel.
+   */
+  setChannelPublicKey(channelId: string, publicKeyBase64: string): void {
+    SocketClient.assertDappKey(this.clientType, publicKeyBase64);
+    this.channelPublicKeys.set(channelId, publicKeyBase64);
+  }
+
+  getChannelPublicKey(channelId: string): string | null {
+    return this.channelPublicKeys.get(channelId) ?? this.publicKeyBase64;
+  }
+
+  /**
+   * dApp-only: a PK for channels that have none registered through
+   * setChannelPublicKey().
+   */
+  setPublicKey(publicKeyBase64: string): void {
+    SocketClient.assertDappKey(this.clientType, publicKeyBase64);
     this.publicKeyBase64 = publicKeyBase64;
   }
 
@@ -353,9 +401,8 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
         clientType: 'dapp' | 'wallet';
         publicKey?: string;
       } = { channelId, clientType: this.clientType };
-      if (this.clientType === 'dapp' && this.publicKeyBase64) {
-        payload.publicKey = this.publicKeyBase64;
-      }
+      const channelKey = this.clientType === 'dapp' ? this.getChannelPublicKey(channelId) : null;
+      if (channelKey) payload.publicKey = channelKey;
 
       socket.emit('join_channel', payload, (response: unknown) => {
         if (!isRecord(response)) {
@@ -411,7 +458,10 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
               : 'Failed to join channel';
           logError('Socket', `Failed to join channel: ${relayError}`);
           abandonJoin();
-          finish({ error: new Error(relayError) });
+          const refusal = classifyJoinRefusal(relayError);
+          finish({
+            error: refusal ? new RelayJoinRefusedError(refusal, relayError) : new Error(relayError),
+          });
         }
       });
     });

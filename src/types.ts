@@ -31,6 +31,13 @@ export interface DAppSession {
   version: 5;
   channelId: string;
   keyExchange: PersistedSession;
+  /**
+   * Base64 ML-KEM-768 public key the dApp registered with the relay for this
+   * channel. It is public data the relay already holds, and the relay requires
+   * every dApp join on the channel to present it. Absent in records written
+   * before 5.2.2.
+   */
+  dappPublicKey?: string;
   dappMetadata: DAppMetadata;
   connectedAccounts: string[];
   chainId: string;
@@ -107,9 +114,19 @@ export interface LateResponse {
 }
 
 /** EIP-1193 provider events */
+/**
+ * Stable machine-readable reason attached to a `disconnect` event when the
+ * cause is known. Match on this value, never on the message text.
+ *
+ * - `session_not_restorable`: the stored pairing cannot be rejoined (the relay
+ *   refused the stored channel). The SDK dropped it locally; call
+ *   `getConnectionURI()` or `newConnection()` to pair again.
+ */
+export type DisconnectReason = 'session_not_restorable';
+
 export interface ProviderEvents {
   connect: (info: { chainId: string }) => void;
-  disconnect: (error: { code: number; message: string }) => void;
+  disconnect: (error: { code: number; message: string; reason?: DisconnectReason }) => void;
   chainChanged: (chainId: string) => void;
   accountsChanged: (accounts: string[]) => void;
   message: (message: { type: string; data: unknown }) => void;

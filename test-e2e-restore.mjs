@@ -291,6 +291,9 @@ async function pairedSession({ closeOnTerminate = true, terminateDelayMs = 0 } =
 
 async function reload(old, storageKey) {
   killTab(old);
+  // The relay notices the closed socket asynchronously, as it does for a page
+  // that was navigated away from.
+  await sleep(150);
   const next = newDapp(storageKey, { autoReconnect: true });
   return next;
 }

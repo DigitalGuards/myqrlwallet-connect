@@ -12,7 +12,7 @@ import {
   type PersistedSession,
   type SynAckMessage,
 } from './KeyExchange.js';
-import { SocketClient, type JoinResult } from './SocketClient.js';
+import { SocketClient, RelayJoinRefusedError, type JoinResult } from './SocketClient.js';
 import {
   DEFAULT_RELAY_URL,
   STORAGE_KEY_PREFIX,
@@ -32,6 +32,7 @@ import {
   DIR_DAPP_TX,
   DIR_WALLET_TX,
   ML_KEM_768_CT_LEN,
+  ML_KEM_768_PK_LEN,
   isCanonicalBase64OfLength,
   toBase64,
 } from './PQCrypto.js';
@@ -309,6 +310,12 @@ function parseStoredSession(raw: string): DAppSession | null {
   }
   const keyExchange = parsePersistedKex(v.keyExchange);
   const dappMetadata = parseDAppMetadata(v.dappMetadata);
+  // Optional: records written before 5.2.2 carry no key. A key that is present
+  // must be a canonical ML-KEM-768 public key, otherwise the record is corrupt.
+  const dappPublicKey = v.dappPublicKey;
+  if (dappPublicKey !== undefined && !isCanonicalBase64OfLength(dappPublicKey, ML_KEM_768_PK_LEN)) {
+    return null;
+  }
   if (
     keyExchange?.cid !== encodedChannelId ||
     !dappMetadata ||
@@ -325,8 +332,10 @@ function parseStoredSession(raw: string): DAppSession | null {
     chainId: parsedChainId,
     createdAt: v.createdAt,
     lastActivity: v.lastActivity,
+    ...(dappPublicKey === undefined ? {} : { dappPublicKey }),
   };
 }
+
 // Best-effort cap: give the outbound TERMINATE up to this long to land on
 // the relay before we tear the socket down. Matches the wallet side.
 const TERMINATE_SEND_TIMEOUT_MS = 800;
@@ -345,6 +354,12 @@ interface ConnectionManagerEvents {
    * instead of running out the full request timeout.
    */
   session_terminated: () => void;
+  /**
+   * The stored pairing cannot be rejoined: the relay refused its channel on
+   * the dApp key binding. The session was dropped locally and the manager is
+   * disconnected and ready for a fresh pairing.
+   */
+  session_not_restorable: () => void;
   error: (error: Error) => void;
 }
 
@@ -439,6 +454,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     }
 
     this.socketClient = new SocketClient(this.relayUrl, 'dapp');
+    this.registerStoredChannelKey(stored);
     this.setupSocketListeners();
   }
 
@@ -478,6 +494,12 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
 
     socketClient.on('error', (err) => {
       if (!isCurrentSocket()) return;
+      if (err instanceof RelayJoinRefusedError) {
+        // An automatic rejoin was refused on the key binding: this channel can
+        // never be joined again by this record.
+        this.dropUnrestorableSession();
+        return;
+      }
       this.emit('error', err);
     });
 
@@ -652,7 +674,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
 
       // PQP3 uploads only the KEM public key to the relay. The capability
       // remains in this generation and its eventual QR/deep-link URI.
-      context.socketClient.setPublicKey(toBase64(pk));
+      context.socketClient.setChannelPublicKey(context.channelId, toBase64(pk));
 
       context.socketClient.connect();
       try {
@@ -775,6 +797,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       return false;
     }
     this.pendingRestore = latest;
+    this.registerStoredChannelKey(latest);
     this.channelId = latest.channelId;
     this.connectedAccounts = latest.connectedAccounts;
     this.chainId = latest.chainId;
@@ -878,9 +901,57 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       return true;
     } catch (err) {
       if (!this.isSessionWorkCurrent(context)) return false;
+      if (err instanceof RelayJoinRefusedError) {
+        warn('ConnectionManager', `Relay refused the stored channel (${err.code}); dropping it`);
+        this.dropUnrestorableSession();
+        return false;
+      }
       logError('ConnectionManager', 'Reconnect failed:', err);
       this.setStatus(ConnectionStatus.DISCONNECTED);
       return false;
+    }
+  }
+
+  /**
+   * The relay holds a dApp key for the stored channel and this record cannot
+   * present it: the record was written by a version that did not persist the
+   * key, or the key differs. No join of that channel can succeed, so keeping
+   * the record would only strand the dApp in a state that reports an offline
+   * wallet. Drop it, leave a clean disconnected state, and tell the caller why.
+   */
+  private dropUnrestorableSession(): void {
+    this.invalidateSessionWork();
+    this.clearReconnectProbe();
+    this.clearUnresponsiveTimer();
+    this.walletPresent = false;
+    this.consecutiveDecryptFailures = 0;
+    this.pendingRestore = null;
+    this.keyExchange = null;
+    const accountsWereAuthorized = this.connectedAccounts.length > 0;
+    this.connectedAccounts = [];
+    if (accountsWereAuthorized) this.emit('accounts_changed', []);
+    this.socketClient.leaveChannel();
+    this.socketClient.disconnect();
+    const storageInvalidated = this.clearSession();
+    if (storageInvalidated) {
+      void this.releaseSessionOwnership();
+    } else {
+      this.emit(
+        'error',
+        new Error('Unable to invalidate stored session; retaining browser-tab ownership')
+      );
+    }
+    this.channelId = randomUuid();
+    this.socketClient = new SocketClient(this.relayUrl, 'dapp');
+    this.setupSocketListeners();
+    this.emit('session_not_restorable');
+    this.setStatus(ConnectionStatus.DISCONNECTED);
+  }
+
+  /** Hand the persisted dApp key of a stored channel to the socket client. */
+  private registerStoredChannelKey(stored: DAppSession | null): void {
+    if (stored?.dappPublicKey) {
+      this.socketClient.setChannelPublicKey(stored.channelId, stored.dappPublicKey);
     }
   }
 
@@ -1149,9 +1220,23 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
 
     if (!this.socketClient.isConnected() || socketChannelId !== channelId) {
       this.socketClient.connect();
-      const result = await this.socketClient.joinChannel(channelId);
-      if (result.terminated) {
-        return { hadRelayChannel: true, alreadyRetired: true };
+      try {
+        const result = await this.socketClient.joinChannel(channelId);
+        if (result.terminated) {
+          return { hadRelayChannel: true, alreadyRetired: true };
+        }
+      } catch (err) {
+        if (err instanceof RelayJoinRefusedError) {
+          // The relay holds a dApp key for this channel that this record cannot
+          // present, so the channel can neither be joined nor closed from here
+          // and expires on the relay's own timer. Nothing is left to retire.
+          warn(
+            'ConnectionManager',
+            `Relay refused the stored channel (${err.code}); it cannot be retired from this session`
+          );
+          return { hadRelayChannel: false, alreadyRetired: false };
+        }
+        throw err;
       }
     }
     return { hadRelayChannel: true, alreadyRetired: false };
@@ -1170,7 +1255,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     const retirement = await this.prepareRelayChannelForRetirement();
     let relayRetired = retirement.alreadyRetired;
     try {
-      if (!relayRetired) {
+      if (!relayRetired && retirement.hadRelayChannel) {
         await this.flushTerminate();
         relayRetired = await this.socketClient.closeChannel();
       }
@@ -1744,10 +1829,12 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       throw new Error('Browser-tab ownership changed while persisting AEAD counters');
     }
 
+    const dappPublicKey = context.socketClient.getChannelPublicKey(context.channelId);
     const session: DAppSession = {
       version: 5,
       channelId: context.channelId,
       keyExchange: persistedKex,
+      ...(dappPublicKey ? { dappPublicKey } : {}),
       dappMetadata: this.dappMetadata,
       connectedAccounts: this.connectedAccounts,
       chainId: this.chainId,

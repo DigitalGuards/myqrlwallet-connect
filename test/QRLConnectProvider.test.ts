@@ -1072,6 +1072,40 @@ describe('QRLConnectProvider', () => {
     });
   });
 
+  describe('session_not_restorable', () => {
+    it('fails pending requests and tags the disconnect event with a stable reason', async () => {
+      mockCM.status = ConnectionStatus.CONNECTED;
+      const disconnectSpy = vi.fn();
+      provider.on('disconnect', disconnectSpy);
+      const promise = provider.request({ method: 'qrl_blockNumber' });
+
+      mockCM.emit('session_not_restorable');
+      mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
+
+      await expect(promise).rejects.toThrow('This pairing can no longer be restored. Connect again.');
+      expect(disconnectSpy).toHaveBeenCalledWith({
+        code: 4900,
+        message: 'This pairing can no longer be restored. Connect again.',
+        reason: 'session_not_restorable',
+      });
+    });
+
+    it('does not carry the reason over to a later, ordinary disconnect', () => {
+      const disconnectSpy = vi.fn();
+      provider.on('disconnect', disconnectSpy);
+
+      mockCM.emit('session_not_restorable');
+      mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
+      mockCM.emit('status_changed', ConnectionStatus.CONNECTING);
+      mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
+
+      expect(disconnectSpy).toHaveBeenLastCalledWith({
+        code: 4900,
+        message: 'Disconnected from QRL Wallet',
+      });
+    });
+  });
+
   describe('account authorization', () => {
     it('does not resolve qrl_requestAccounts from unrelated WALLET_INFO', async () => {
       mockCM.status = ConnectionStatus.CONNECTED;

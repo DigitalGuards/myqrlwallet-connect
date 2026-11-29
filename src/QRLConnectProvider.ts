@@ -20,6 +20,7 @@ import { isMobileBrowser, getAppStoreUrl, attemptWalletRedirect } from './utils/
 import { setDebug } from './utils/logger.js';
 import { randomUuid } from './crypto/primitives.js';
 import {
+  type DisconnectReason,
   type JsonRpcResponse,
   type PendingRequest,
   type ProviderEvents,
@@ -94,6 +95,7 @@ function requestedSwitchChainId(params: unknown[] | undefined): string {
   return canonicalChainId(request.chainId);
 }
 
+const SESSION_NOT_RESTORABLE_MESSAGE = 'This pairing can no longer be restored. Connect again.';
 const TRANSACTION_FIELDS = new Set(['from', 'to', 'value', 'gas', 'data', 'chainId']);
 const QRL_TRANSACTION_MAX_DATA_BYTES = 128 * 1024;
 const QRL_TRANSACTION_MAX_QUANTITY_HEX_DIGITS = 64;
@@ -280,6 +282,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   private requestGeneration = 0;
   private requestCancellationMessage = 'Connection changed while request was pending';
   private lifecycleTransition: 'reset' | 'disconnect' | null = null;
+  private pendingDisconnectReason: DisconnectReason | null = null;
   private disconnectInFlight: Promise<void> | null = null;
   private restrictedRequestActive = false;
   private restrictedRequestQueue: QueuedRestrictedRequest[] = [];
@@ -420,10 +423,14 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       }
 
       if (status === ConnectionStatus.DISCONNECTED) {
-        this.emit('disconnect', {
-          code: 4900,
-          message: 'Disconnected from QRL Wallet',
-        });
+        const reason = this.pendingDisconnectReason;
+        this.pendingDisconnectReason = null;
+        this.emit(
+          'disconnect',
+          reason === 'session_not_restorable'
+            ? { code: 4900, message: SESSION_NOT_RESTORABLE_MESSAGE, reason }
+            : { code: 4900, message: 'Disconnected from QRL Wallet' }
+        );
       }
     });
 
@@ -446,6 +453,14 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
 
     this.connectionManager.on('connection_lost', () => {
       this.cancelAllRequests(new Error('Connection to QRL Wallet lost'));
+    });
+
+    this.connectionManager.on('session_not_restorable', () => {
+      // The relay refused the stored pairing. Requests waiting on it can never
+      // be answered. The disconnect event that follows carries the reason.
+      this.pendingDisconnectReason = 'session_not_restorable';
+      this.cancelAllRequests(new Error(SESSION_NOT_RESTORABLE_MESSAGE));
+      this.clearAllInflight();
     });
 
     this.connectionManager.on('session_terminated', () => {

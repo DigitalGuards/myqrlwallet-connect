@@ -145,7 +145,12 @@ class MockSocketClient extends EventEmitter {
   channelId: string | null = null;
   connected = false;
 
+  channelKeys = new Map<string, string>();
   setPublicKey = vi.fn();
+  setChannelPublicKey = vi.fn((channelId: string, key: string) => {
+    this.channelKeys.set(channelId, key);
+  });
+  getChannelPublicKey = vi.fn((channelId: string) => this.channelKeys.get(channelId) ?? null);
   connect = vi.fn(() => {
     this.connected = true;
   });
@@ -208,7 +213,8 @@ class MockKeyExchange extends EventEmitter {
   });
 }
 
-vi.mock('../src/SocketClient.js', () => ({
+vi.mock('../src/SocketClient.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/SocketClient.js')>()),
   SocketClient: vi.fn().mockImplementation(function () {
     latestMockSocket = new MockSocketClient();
     return latestMockSocket;
@@ -227,6 +233,18 @@ vi.mock('../src/KeyExchange.js', () => ({
 }));
 
 import { ConnectionManager } from '../src/ConnectionManager.js';
+import { RelayJoinRefusedError } from '../src/SocketClient.js';
+
+const DAPP_KEY = btoa(String.fromCharCode(...new Uint8Array(1184)));
+const STORED_CHANNEL = '11111111-1111-4111-8111-111111111111';
+const STORAGE_KEY = '@qrlwallet/connect:session';
+
+function storedSessionWithKey(dappPublicKey: unknown): string {
+  const record: unknown = JSON.parse(storedSession());
+  assert(isRecord(record));
+  record.dappPublicKey = dappPublicKey;
+  return JSON.stringify(record);
+}
 
 /** Construct a manager with a completed (mock) handshake on a live socket. */
 async function pairedManager() {
@@ -1759,5 +1777,152 @@ describe('ConnectionManager desync teardown', () => {
     storageOptions.failWrites = false;
     await first.disconnect();
     await second.disconnect();
+  });
+});
+
+describe('ConnectionManager dApp key on every join of a channel', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    nextJoinError = null;
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('registers the key against the channel it belongs to and persists it with the session', async () => {
+    const values = installBrowserStorage();
+    const { cm, socket, kex } = await pairedManager();
+    expect(socket.setChannelPublicKey).toHaveBeenCalledWith(cm.getChannelId(), DAPP_KEY);
+    kex.exportPersisted.mockResolvedValue({ ...PERSISTED_KEX, cid: 'ERERERERQRGBEREREREREQ==' });
+
+    await cm.authorizeAccounts([ADDRESS_A]);
+
+    const stored: unknown = JSON.parse(values.get(STORAGE_KEY) ?? 'null');
+    assert(isRecord(stored));
+    expect(stored.dappPublicKey).toBe(DAPP_KEY);
+    expect(stored.version).toBe(5);
+    await cm.disconnect();
+  });
+
+  it('hands a stored key to the socket client before any join of the restored channel', async () => {
+    const values = installBrowserStorage();
+    values.set(STORAGE_KEY, storedSessionWithKey(DAPP_KEY));
+
+    const cm = new ConnectionManager({
+      dappMetadata: { name: 'Keyed restore', url: 'https://keyed.invalid' },
+    });
+
+    expect(latestMockSocket.setChannelPublicKey).toHaveBeenCalledWith(STORED_CHANNEL, DAPP_KEY);
+    expect(latestMockSocket.joinChannel).not.toHaveBeenCalled();
+    await cm.disconnect();
+  });
+
+  it('keeps reading a record that has no key and registers nothing for it', async () => {
+    const values = installBrowserStorage();
+    values.set(STORAGE_KEY, storedSession());
+
+    const cm = new ConnectionManager({
+      dappMetadata: { name: 'Earlier record', url: 'https://earlier.invalid' },
+    });
+
+    expect(cm.hasStoredSession()).toBe(true);
+    expect(latestMockSocket.setChannelPublicKey).not.toHaveBeenCalled();
+    await cm.disconnect();
+  });
+
+  it('treats a stored key that is not a canonical ML-KEM public key as a corrupt record', async () => {
+    for (const badKey of ['AA==', 7, null, `${DAPP_KEY}AAAA`, '!!!']) {
+      const values = installBrowserStorage();
+      values.set(STORAGE_KEY, storedSessionWithKey(badKey));
+      const cm = new ConnectionManager({
+        dappMetadata: { name: 'Corrupt key', url: 'https://corrupt-key.invalid' },
+      });
+      expect(cm.hasStoredSession()).toBe(false);
+      expect(values.has(STORAGE_KEY)).toBe(false);
+      await cm.disconnect();
+    }
+  });
+
+  it('drops a restored session the relay refuses on the key binding and reports why', async () => {
+    const values = installBrowserStorage();
+    values.set(STORAGE_KEY, storedSession());
+    const hydrate = vi.mocked(
+      (await import('../src/KeyExchange.js')).KeyExchange
+    ).sessionFromPersisted;
+    hydrate.mockResolvedValueOnce(malformed(undefined));
+    const cm = new ConnectionManager({
+      dappMetadata: { name: 'Refused restore', url: 'https://refused.invalid' },
+    });
+    const refusedSocket = latestMockSocket;
+    nextJoinError = new RelayJoinRefusedError(
+      'dapp_key_required',
+      'dApp public key required for this channel'
+    );
+    const reasons = vi.fn();
+    cm.on('session_not_restorable', reasons);
+    const accounts = vi.fn();
+    cm.on('accounts_changed', accounts);
+
+    await expect(cm.reconnect()).resolves.toBe(false);
+
+    expect(reasons).toHaveBeenCalledOnce();
+    expect(accounts).toHaveBeenCalledWith([]);
+    expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+    expect(cm.hasStoredSession()).toBe(false);
+    expect(cm.isPaired()).toBe(false);
+    expect(refusedSocket.disconnect).toHaveBeenCalled();
+
+    await expect(cm.getConnectionURI()).resolves.toMatch(/^qrlconnect:\/\/\?q=/);
+    await cm.disconnect();
+  });
+
+  it('ends disconnect() cleanly when the relay refuses the join that would retire the channel', async () => {
+    const values = installBrowserStorage();
+    values.set(STORAGE_KEY, storedSession());
+    const cm = new ConnectionManager({
+      dappMetadata: { name: 'Refused retire', url: 'https://refused-retire.invalid' },
+    });
+    const refusedSocket = latestMockSocket;
+    nextJoinError = new RelayJoinRefusedError(
+      'dapp_key_required',
+      'dApp public key required for this channel'
+    );
+
+    await expect(cm.disconnect()).resolves.toBeUndefined();
+
+    expect(refusedSocket.closeChannel).not.toHaveBeenCalled();
+    expect(values.has(STORAGE_KEY)).toBe(false);
+    expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+    await cm.disconnect();
+  });
+
+  it('lets resetForNewChannel() and a fresh URI proceed after a refused retirement join', async () => {
+    const values = installBrowserStorage();
+    values.set(STORAGE_KEY, storedSession());
+    const cm = new ConnectionManager({
+      dappMetadata: { name: 'Refused reset', url: 'https://refused-reset.invalid' },
+    });
+    nextJoinError = new RelayJoinRefusedError(
+      'dapp_key_mismatch',
+      'Channel is already bound to a different dApp public key'
+    );
+
+    await expect(cm.resetForNewChannel()).resolves.toBeUndefined();
+    expect(values.has(STORAGE_KEY)).toBe(false);
+    await expect(cm.getConnectionURI()).resolves.toMatch(/^qrlconnect:\/\/\?q=/);
+    await cm.disconnect();
+  });
+
+  it('still reports a join failure that is not a key refusal as a failed retirement', async () => {
+    const values = installBrowserStorage();
+    values.set(STORAGE_KEY, storedSession());
+    const cm = new ConnectionManager({
+      dappMetadata: { name: 'Other refusal', url: 'https://other-refusal.invalid' },
+    });
+    nextJoinError = new Error('A dapp participant is already connected');
+
+    await expect(cm.disconnect()).rejects.toThrow('Unable to retire the relay channel');
+    expect(values.has(STORAGE_KEY)).toBe(true);
   });
 });
