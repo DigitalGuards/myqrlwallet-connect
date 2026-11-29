@@ -85,7 +85,7 @@ vi.mock('../src/ConnectionManager.js', () => ({
 }));
 
 import { QRLConnectProvider } from '../src/QRLConnectProvider.js';
-import type { QRLConnectOptions } from '../src/types.js';
+import type { ProviderEvents, QRLConnectOptions } from '../src/types.js';
 
 describe('QRLConnectProvider', () => {
   let provider: QRLConnectProvider;
@@ -1144,7 +1144,7 @@ describe('QRLConnectProvider', () => {
 
   describe('typed disconnect reasons', () => {
     it('tells wallet_away, owned_by_another_tab and no reason apart on the disconnect event', () => {
-      const disconnectSpy = vi.fn();
+      const disconnectSpy = vi.fn<ProviderEvents['disconnect']>();
       provider.on('disconnect', disconnectSpy);
 
       mockCM.reason = 'wallet_away';
@@ -1154,7 +1154,7 @@ describe('QRLConnectProvider', () => {
       mockCM.reason = null;
       mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
 
-      expect(disconnectSpy.mock.calls.map((call) => (call[0] as { reason?: string }).reason)).toEqual([
+      expect(disconnectSpy.mock.calls.map(([event]) => event.reason)).toEqual([
         'wallet_away',
         'owned_by_another_tab',
         undefined,
