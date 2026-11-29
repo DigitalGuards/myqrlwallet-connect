@@ -42,12 +42,14 @@ import { log, warn, error as logError } from './utils/logger.js';
 import {
   type DAppMetadata,
   type DAppSession,
+  type DisconnectReason,
   type RelayMessage,
   type JsonRpcRequest,
   type JsonRpcResponse,
   ConnectionStatus,
   KeyExchangeMessageType,
   MessageType,
+  SessionOwnedByAnotherTabError,
 } from './types.js';
 
 const DAPP_PARTICIPANT_CONFLICT_ERROR_MSG = 'dapp participant is already connected';
@@ -394,6 +396,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   private readonly persistenceEnabled: boolean;
   private readonly sessionOwnership: SessionOwnership | null;
   private persistenceBroken = false;
+  private disconnectReason: DisconnectReason | null = null;
   // Counts the times the relay itself reported the channel closed (a 'close'
   // event or a tombstone on join). disconnect() and resetForNewChannel() compare
   // it across their awaits.
@@ -614,7 +617,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   async getConnectionURI(retryOnConflict = true): Promise<string> {
     const acquisitionGeneration = this.sessionGeneration;
     if (!(await this.acquireSessionOwnership())) {
-      throw new Error('This QRL Connect session is active in another browser tab');
+      throw new SessionOwnedByAnotherTabError();
     }
     if (this.sessionGeneration !== acquisitionGeneration) {
       throw new Error('QRL Connect session changed while browser-tab ownership was pending');
@@ -773,7 +776,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
 
     const acquisitionGeneration = this.sessionGeneration;
     if (!(await this.acquireSessionOwnership())) {
-      this.setStatus(ConnectionStatus.DISCONNECTED);
+      this.setStatus(ConnectionStatus.DISCONNECTED, 'owned_by_another_tab');
       return false;
     }
     // resetForNewChannel(), getConnectionURI(), or disconnect() may have
@@ -911,7 +914,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         return false;
       }
       logError('ConnectionManager', 'Reconnect failed:', err);
-      this.setStatus(ConnectionStatus.DISCONNECTED);
+      this.setStatus(ConnectionStatus.DISCONNECTED, 'wallet_away');
       return false;
     }
   }
@@ -948,8 +951,9 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     this.channelId = randomUuid();
     this.socketClient = new SocketClient(this.relayUrl, 'dapp');
     this.setupSocketListeners();
+    this.disconnectReason = 'session_not_restorable';
     this.emit('session_not_restorable');
-    this.setStatus(ConnectionStatus.DISCONNECTED);
+    this.setStatus(ConnectionStatus.DISCONNECTED, 'session_not_restorable');
   }
 
   /** Hand the persisted dApp key of a stored channel to the socket client. */
@@ -1089,7 +1093,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       // terminate is what clears it).
       this.socketClient.leaveChannel();
       this.socketClient.disconnect();
-      this.setStatus(ConnectionStatus.DISCONNECTED);
+      this.setStatus(ConnectionStatus.DISCONNECTED, 'wallet_away');
     }, RECONNECT_WALLET_PROBE_MS);
   }
 
@@ -1248,6 +1252,26 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   }
 
   /**
+   * A stored session this tab has not claimed belongs to whichever tab holds its
+   * Web Lock. Retiring it from here would tombstone the owner's channel and wipe
+   * the owner's record, so claim it first and refuse when another tab has it.
+   */
+  private async claimStoredSessionOrThrow(): Promise<void> {
+    if (!(await this.acquireSessionOwnership())) {
+      this.setStatus(ConnectionStatus.DISCONNECTED, 'owned_by_another_tab');
+      throw new SessionOwnedByAnotherTabError();
+    }
+  }
+
+  /**
+   * A restore that is still deciding ownership settles it itself, and the
+   * caller then cancels it. Only a settled, unclaimed record needs the claim.
+   */
+  private needsOwnershipClaim(): boolean {
+    return this.pendingRestore !== null && this.restoreInFlight === null;
+  }
+
+  /**
    * Reset to a fresh channel + keypair. Sends TERMINATE to any live peer,
    * drops the persisted session, and prepares a clean state for
    * getConnectionURI() to be called again.
@@ -1257,8 +1281,16 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     this.clearReconnectProbe();
     this.walletPresent = false;
 
+    if (this.needsOwnershipClaim()) await this.claimStoredSessionOrThrow();
     const closesBefore = this.relayClosesObserved;
-    const retirement = await this.prepareRelayChannelForRetirement();
+    let retirement: { hadRelayChannel: boolean; alreadyRetired: boolean };
+    try {
+      retirement = await this.prepareRelayChannelForRetirement();
+    } catch (err) {
+      // A transient failure (network, timeout, a live participant): keep the
+      // stored session and the tab's ownership so a later attempt can retire it.
+      throw new Error('Unable to retire the previous relay channel', { cause: err });
+    }
     let relayRetired = retirement.alreadyRetired;
     try {
       if (!relayRetired && retirement.hadRelayChannel) {
@@ -1307,6 +1339,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     this.clearReconnectProbe();
     this.walletPresent = false;
 
+    if (this.needsOwnershipClaim()) await this.claimStoredSessionOrThrow();
     let hadRelayChannel =
       this.socketClient.getChannelId() !== null ||
       this.pendingRestore !== null ||
@@ -1746,8 +1779,19 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     }
   }
 
-  private setStatus(status: ConnectionStatus): void {
-    if (this.status !== status) {
+  /** Why the manager is DISCONNECTED, when that has a more specific cause. */
+  getDisconnectReason(): DisconnectReason | null {
+    return this.disconnectReason;
+  }
+
+  private setStatus(status: ConnectionStatus, reason: DisconnectReason | null = null): void {
+    const previousReason = this.disconnectReason;
+    this.disconnectReason = status === ConnectionStatus.DISCONNECTED ? reason : null;
+    // A tab that never left DISCONNECTED still has to hear a new reason
+    // (for example that another tab owns the session).
+    const newReason =
+      status === ConnectionStatus.DISCONNECTED && reason !== null && reason !== previousReason;
+    if (this.status !== status || newReason) {
       this.status = status;
       this.emit('status_changed', status);
     }

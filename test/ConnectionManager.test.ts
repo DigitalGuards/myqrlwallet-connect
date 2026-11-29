@@ -1953,3 +1953,166 @@ describe('ConnectionManager dApp key on every join of a channel', () => {
     expect(values.has(STORAGE_KEY)).toBe(true);
   });
 });
+
+describe('ConnectionManager ownership, typed reasons and retirement', () => {
+  const dapp = (name: string) => ({
+    dappMetadata: { name, url: 'https://reasons.invalid' },
+  });
+  const refusal = () =>
+    new RelayJoinRefusedError('dapp_key_required', 'dApp public key required for this channel');
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    nextJoinError = null;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('a tab that cannot take ownership gets owned_by_another_tab and leaves the owner record alone', async () => {
+    const values = installBrowserStorage({ lockManager: fakeLockManager() });
+    values.set(STORAGE_KEY, storedSession());
+    const owner = new ConnectionManager(dapp('Owner'));
+    const ownerSocket = latestMockSocket;
+    await expect(owner.reconnect()).resolves.toBe(true);
+
+    const second = new ConnectionManager(dapp('Second'));
+    const secondSocket = latestMockSocket;
+    const secondStatuses = vi.fn();
+    second.on('status_changed', secondStatuses);
+    await expect(second.reconnect()).resolves.toBe(false);
+    // The tab was DISCONNECTED all along; it still hears the new reason.
+    expect(secondStatuses).toHaveBeenLastCalledWith(ConnectionStatus.DISCONNECTED);
+    expect(second.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+    expect(second.getDisconnectReason()).toBe('owned_by_another_tab');
+
+    const recordBefore = values.get(STORAGE_KEY);
+    await expect(second.disconnect()).rejects.toMatchObject({ code: 'owned_by_another_tab' });
+    await expect(second.resetForNewChannel()).rejects.toMatchObject({ code: 'owned_by_another_tab' });
+    await expect(second.getConnectionURI()).rejects.toMatchObject({ code: 'owned_by_another_tab' });
+
+    expect(values.get(STORAGE_KEY)).toBe(recordBefore);
+    expect(secondSocket.joinChannel).not.toHaveBeenCalled();
+    expect(secondSocket.closeChannel).not.toHaveBeenCalled();
+    expect(ownerSocket.closeChannel).not.toHaveBeenCalled();
+    expect(owner.isPaired()).toBe(false);
+    expect(owner.getStatus()).not.toBe(ConnectionStatus.DISCONNECTED);
+    await owner.disconnect();
+  });
+
+  it('reports wallet_away when the reconnect probe runs out, and when the relay is unreachable', async () => {
+    vi.useFakeTimers();
+    installBrowserStorage();
+    const { cm, socket } = await pairedManager();
+    socket.emit('reconnected', {
+      bufferedMessages: [],
+      channelPublicKey: null,
+      participants: [],
+      terminated: false,
+    });
+    await vi.advanceTimersByTimeAsync(12_001);
+    expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+    expect(cm.getDisconnectReason()).toBe('wallet_away');
+
+    vi.useRealTimers();
+    const values = installBrowserStorage();
+    values.set(STORAGE_KEY, storedSession());
+    const offline = new ConnectionManager(dapp('Offline'));
+    nextJoinError = new Error('Socket disconnected before join acknowledgement: transport close');
+    await expect(offline.reconnect()).resolves.toBe(false);
+    expect(offline.getDisconnectReason()).toBe('wallet_away');
+    expect(offline.hasStoredSession()).toBe(true);
+  });
+
+  it('has no reason for an explicit disconnect and clears a reason when the status moves on', async () => {
+    const values = installBrowserStorage();
+    values.set(STORAGE_KEY, storedSession());
+    const cm = new ConnectionManager(dapp('Plain'));
+    nextJoinError = new Error('offline');
+    await cm.reconnect();
+    expect(cm.getDisconnectReason()).toBe('wallet_away');
+    await cm.disconnect();
+    expect(cm.getDisconnectReason()).toBeNull();
+  });
+
+  it('keeps the stored session and the lock after a transient retirement failure, and retires on retry', async () => {
+    const values = installBrowserStorage({ lockManager: fakeLockManager() });
+    values.set(STORAGE_KEY, storedSession());
+    const cm = new ConnectionManager(dapp('Transient'));
+    nextJoinError = new Error('Socket disconnected before join acknowledgement: transport close');
+
+    await expect(cm.disconnect()).rejects.toThrow('Unable to retire the relay channel');
+    expect(values.has(STORAGE_KEY)).toBe(true);
+    const other = new ConnectionManager(dapp('Other tab'));
+    await expect(other.reconnect()).resolves.toBe(false);
+    expect(other.getDisconnectReason()).toBe('owned_by_another_tab');
+
+    await expect(cm.disconnect()).resolves.toBeUndefined();
+    expect(values.has(STORAGE_KEY)).toBe(false);
+    await expect(new ConnectionManager(dapp('After')).getConnectionURI()).resolves.toMatch(
+      /^qrlconnect:/
+    );
+  });
+
+  it('keeps the stored session after a transient failure in resetForNewChannel()', async () => {
+    const values = installBrowserStorage({ lockManager: fakeLockManager() });
+    values.set(STORAGE_KEY, storedSession());
+    const cm = new ConnectionManager(dapp('Transient reset'));
+    nextJoinError = new Error('Socket disconnected before join acknowledgement: transport close');
+
+    await expect(cm.resetForNewChannel()).rejects.toThrow(
+      'Unable to retire the previous relay channel'
+    );
+    expect(values.has(STORAGE_KEY)).toBe(true);
+    await expect(cm.resetForNewChannel()).resolves.toBeUndefined();
+    expect(values.has(STORAGE_KEY)).toBe(false);
+  });
+
+  it('releases the Web Lock when a refused retirement drops the session, so another instance can pair', async () => {
+    const values = installBrowserStorage({ lockManager: fakeLockManager() });
+    values.set(STORAGE_KEY, storedSession());
+    const cm = new ConnectionManager(dapp('Refused'));
+    nextJoinError = refusal();
+
+    await expect(cm.disconnect()).resolves.toBeUndefined();
+    expect(values.has(STORAGE_KEY)).toBe(false);
+    await expect(new ConnectionManager(dapp('Next')).getConnectionURI()).resolves.toMatch(
+      /^qrlconnect:/
+    );
+  });
+
+  it('releases the Web Lock when a refused restore drops the session, and the same manager pairs again', async () => {
+    const values = installBrowserStorage({ lockManager: fakeLockManager() });
+    values.set(STORAGE_KEY, storedSession());
+    const cm = new ConnectionManager(dapp('Refused restore'));
+    nextJoinError = refusal();
+
+    await expect(cm.reconnect()).resolves.toBe(false);
+    expect(cm.getDisconnectReason()).toBe('session_not_restorable');
+    await expect(new ConnectionManager(dapp('Peer')).getConnectionURI()).resolves.toMatch(
+      /^qrlconnect:/
+    );
+    await expect(cm.getConnectionURI()).rejects.toMatchObject({ code: 'owned_by_another_tab' });
+  });
+
+  it('leaves nothing of a dropped restore behind: no socket activity after the drop', async () => {
+    const values = installBrowserStorage({ lockManager: fakeLockManager() });
+    values.set(STORAGE_KEY, storedSession());
+    const cm = new ConnectionManager(dapp('No leftovers'));
+    const droppedSocket = latestMockSocket;
+    nextJoinError = refusal();
+    await cm.reconnect();
+    droppedSocket.connect.mockClear();
+    droppedSocket.joinChannel.mockClear();
+
+    cm.resume();
+    await cm.ensureChannelJoined();
+
+    expect(droppedSocket.connect).not.toHaveBeenCalled();
+    expect(droppedSocket.joinChannel).not.toHaveBeenCalled();
+    expect(latestMockSocket.joinChannel).not.toHaveBeenCalled();
+    expect(droppedSocket.disconnect).toHaveBeenCalled();
+  });
+});

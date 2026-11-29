@@ -41,13 +41,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all the same. A close that the relay itself reports during the retirement now
   counts as retired.
 
+- A relay channel that cannot be retired is handled in the SDK. A refusal on
+  the dApp key binding is permanent: the local session is dropped, the Web Lock
+  is released, and `newConnection()` continues to the new pairing. Any other
+  failure (network, timeout, a live participant) is transient: the stored
+  session and the tab's ownership are kept, the call rejects with "Unable to
+  retire the relay channel" (or "...previous relay channel"), and a later
+  `disconnect()` can still tombstone the channel.
+- Dropping a session also removes the foreground and online listeners of that
+  session, and a failed pairing attempt that leaves nothing stored removes them
+  too. `getConnectionURI()` and `newConnection()` arm them again.
+
 ### Added
 
-- The `disconnect` event carries an optional `reason`. `session_not_restorable`
-  means the relay refused the stored pairing and the SDK dropped it; pair again
-  with `getConnectionURI()` or `newConnection()`. Match on `reason`, never on
-  `message`. Requests that were waiting reject with
-  `SessionNotRestorableError`, whose `code` is `session_not_restorable`.
+- The `disconnect` event carries an optional `reason`, also readable with
+  `getDisconnectReason()` while the status is `disconnected`. Match on `reason`
+  and on the `code` of the errors below, never on `message`.
+  - `session_not_restorable`: the relay refused the stored pairing and the SDK
+    dropped it, released its Web Lock and cleared its storage. Pair again with
+    `getConnectionURI()` or `newConnection()` on the same provider.
+  - `wallet_away`: the pairing is intact and kept. The wallet did not rejoin
+    within the probe window, or the relay could not be reached. Any request
+    resumes it.
+  - `owned_by_another_tab`: another tab of the site owns the stored pairing.
+    This tab leaves the record and the relay channel alone. A tab that was
+    already `disconnected` receives the event too.
+  - No `reason`: an explicit `disconnect()`, a wallet TERMINATE, or a failed
+    pairing attempt. Requests that were waiting reject with
+  `SessionNotRestorableError` (`code` `session_not_restorable`). In a tab that
+  does not own the pairing, `request()`, `getConnectionURI()`, `newConnection()`
+  and `disconnect()` reject with `SessionOwnedByAnotherTabError` (`code`
+  `owned_by_another_tab`) before they touch the relay or storage.
 - `RelayJoinRefusedError`, with `code` set to `dapp_key_required` or
   `dapp_key_mismatch`, is what `SocketClient.joinChannel()` rejects with when
   the relay refuses a dApp join on the key binding. The relay answers with text

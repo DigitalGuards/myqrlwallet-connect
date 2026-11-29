@@ -513,7 +513,20 @@ scenario(
     const { dapp, wallet, storageKey } = await pairedSession();
     const second = newDapp(storageKey, { autoReconnect: true });
     await sleep(300);
-    await second.disconnect().catch(() => undefined);
+    const recordBefore = storageMap.get(storageKey);
+    assert.equal(second.getDisconnectReason(), 'owned_by_another_tab');
+    assert.equal(second.events.disconnect.at(-1)?.reason, 'owned_by_another_tab');
+    await assert.rejects(second.disconnect(), { code: 'owned_by_another_tab' });
+    await assert.rejects(second.newConnection(), { code: 'owned_by_another_tab' });
+    await assert.rejects(second.getConnectionURI(), { code: 'owned_by_another_tab' });
+    await assert.rejects(
+      second.request({
+        method: 'qrl_sendTransaction',
+        params: [{ from: WALLET_ADDRESS, to: OTHER_ADDRESS, value: '0x1' }],
+      }),
+      { code: 'owned_by_another_tab' }
+    );
+    assert.equal(storageMap.get(storageKey), recordBefore, 'the owner record is untouched');
     assert.equal(dapp.hasStoredSession(), true, 'the owning tab keeps its stored session');
     const hash = await dapp.request({
       method: 'qrl_sendTransaction',
@@ -521,6 +534,23 @@ scenario(
     });
     assert.equal(hash, TX_HASH);
     wallet.close();
+  }
+);
+
+scenario(
+  'wallet away: the probe runs out, the disconnect event says wallet_away and the session is kept',
+  async () => {
+    const { dapp, wallet, storageKey } = await pairedSession();
+    wallet.close();
+    await sleep(100);
+    const restored = await reload(dapp, storageKey);
+    await waitFor(
+      () => restored.events.disconnect.some((event) => event.reason === 'wallet_away'),
+      'the reconnect probe to give up',
+      20000
+    );
+    assert.equal(restored.getDisconnectReason(), 'wallet_away');
+    assert.equal(restored.hasStoredSession(), true);
   }
 );
 
@@ -546,6 +576,7 @@ scenario(
     assert.equal(restored.events.disconnect[0].reason, LEGACY_REASON);
     assert.equal(restored.getStatus(), ConnectionStatus.DISCONNECTED);
     assert.equal(restored.hasStoredSession(), false);
+    assert.equal(heldLocks.size, 0, 'the Web Lock is released with the dropped session');
     const uri = await restored.newConnection();
     assert.match(uri, /^qrlconnect:\/\/\?q=/);
     wallet.close();

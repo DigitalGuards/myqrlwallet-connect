@@ -32,7 +32,12 @@ class MockConnectionManager extends EventEmitter {
   channelId = 'mock-channel';
   paired = false;
   walletPresent = false;
+  reason: 'session_not_restorable' | 'wallet_away' | 'owned_by_another_tab' | null = null;
+  resume = vi.fn();
 
+  getDisconnectReason() {
+    return this.reason;
+  }
   getStatus() {
     return this.status;
   }
@@ -1080,6 +1085,7 @@ describe('QRLConnectProvider', () => {
       const promise = provider.request({ method: 'qrl_blockNumber' });
 
       mockCM.emit('session_not_restorable');
+      mockCM.reason = 'session_not_restorable';
       mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
 
       await expect(promise).rejects.toMatchObject({
@@ -1099,8 +1105,10 @@ describe('QRLConnectProvider', () => {
       provider.on('disconnect', disconnectSpy);
 
       mockCM.emit('session_not_restorable');
+      mockCM.reason = 'session_not_restorable';
       mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
       expect(disconnectSpy).toHaveBeenCalledTimes(1);
+      mockCM.reason = null;
       mockCM.emit('status_changed', ConnectionStatus.CONNECTING);
       mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
 
@@ -1124,12 +1132,110 @@ describe('QRLConnectProvider', () => {
         reason: 'session_not_restorable',
       });
 
+      mockCM.reason = null;
       mockCM.emit('status_changed', ConnectionStatus.CONNECTING);
       mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
       expect(disconnectSpy).toHaveBeenLastCalledWith({
         code: 4900,
         message: 'Disconnected from QRL Wallet',
       });
+    });
+  });
+
+  describe('typed disconnect reasons', () => {
+    it('tells wallet_away, owned_by_another_tab and no reason apart on the disconnect event', () => {
+      const disconnectSpy = vi.fn();
+      provider.on('disconnect', disconnectSpy);
+
+      mockCM.reason = 'wallet_away';
+      mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
+      mockCM.reason = 'owned_by_another_tab';
+      mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
+      mockCM.reason = null;
+      mockCM.emit('status_changed', ConnectionStatus.DISCONNECTED);
+
+      expect(disconnectSpy.mock.calls.map((call) => (call[0] as { reason?: string }).reason)).toEqual([
+        'wallet_away',
+        'owned_by_another_tab',
+        undefined,
+      ]);
+      mockCM.reason = 'wallet_away';
+      expect(provider.getDisconnectReason()).toBe('wallet_away');
+    });
+
+    it('rejects a request that could not join with the typed error for the reason', async () => {
+      mockCM.status = ConnectionStatus.DISCONNECTED;
+      mockCM.ensureChannelJoined.mockResolvedValue(false);
+
+      mockCM.reason = 'owned_by_another_tab';
+      await expect(provider.request({ method: 'qrl_blockNumber' })).rejects.toMatchObject({
+        code: 'owned_by_another_tab',
+        message: 'This site is paired in another tab.',
+      });
+      mockCM.reason = 'session_not_restorable';
+      await expect(provider.request({ method: 'qrl_blockNumber' })).rejects.toMatchObject({
+        code: 'session_not_restorable',
+      });
+      mockCM.reason = 'wallet_away';
+      await expect(provider.request({ method: 'qrl_blockNumber' })).rejects.toThrow(
+        'Not connected to QRL Wallet'
+      );
+    });
+  });
+
+  describe('resume listeners of a dropped session', () => {
+    class FakeWindow extends EventTarget {}
+    class FakeDocument extends EventTarget {
+      visibilityState = 'visible';
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    });
+
+    it('stops reacting to focus, online and pageshow once the manager drops the session', () => {
+      vi.useFakeTimers();
+      const win = new FakeWindow();
+      const doc = new FakeDocument();
+      vi.stubGlobal('window', win);
+      vi.stubGlobal('document', doc);
+      const armed = new QRLConnectProvider(defaultOptions);
+      const manager = latestMockCM;
+
+      win.dispatchEvent(new Event('online'));
+      vi.advanceTimersByTime(400);
+      expect(manager.resume).toHaveBeenCalledTimes(1);
+
+      manager.emit('session_not_restorable');
+      win.dispatchEvent(new Event('online'));
+      win.dispatchEvent(new Event('pageshow'));
+      doc.dispatchEvent(new Event('visibilitychange'));
+      vi.advanceTimersByTime(400);
+
+      expect(manager.resume).toHaveBeenCalledTimes(1);
+      void armed;
+    });
+
+    it('re-arms them when the same provider pairs again, and drops them after a failed attempt', async () => {
+      vi.useFakeTimers();
+      const win = new FakeWindow();
+      vi.stubGlobal('window', win);
+      vi.stubGlobal('document', new FakeDocument());
+      const armed = new QRLConnectProvider(defaultOptions);
+      const manager = latestMockCM;
+      manager.emit('session_not_restorable');
+
+      await armed.getConnectionURI();
+      win.dispatchEvent(new Event('online'));
+      vi.advanceTimersByTime(400);
+      expect(manager.resume).toHaveBeenCalledTimes(1);
+
+      manager.getConnectionURI.mockRejectedValueOnce(new Error('relay down'));
+      await expect(armed.getConnectionURI()).rejects.toThrow('relay down');
+      win.dispatchEvent(new Event('online'));
+      vi.advanceTimersByTime(400);
+      expect(manager.resume).toHaveBeenCalledTimes(1);
     });
   });
 

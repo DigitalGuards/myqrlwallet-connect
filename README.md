@@ -289,7 +289,11 @@ session, `disconnect()`, `newConnection()` and the automatic rejoin all send it.
 A session stored by a version before 5.2.2 has no key. If the relay refuses it
 for that reason, the SDK drops it locally, emits `disconnect` with
 `reason: 'session_not_restorable'`, and is ready for `getConnectionURI()` or
-`newConnection()`. Branch on `reason`; the message text is for display only.
+`newConnection()`. The other reasons are `wallet_away` (pairing kept, any request
+resumes it) and `owned_by_another_tab` (another tab owns the pairing; this tab
+touches nothing). Branch on `reason`, or on the `code` of
+`SessionNotRestorableError` and `SessionOwnedByAnotherTabError`; the message
+text is for display only.
 
 Malformed handshake frames and ambiguous relay acknowledgements retire the
 affected pairing. A fresh QR starts a new key, channel, and request generation;

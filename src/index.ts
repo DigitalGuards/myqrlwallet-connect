@@ -30,6 +30,7 @@ export {
   type QrlTypedDataPayload,
   ConnectionStatus,
   SessionNotRestorableError,
+  SessionOwnedByAnotherTabError,
   KeyExchangeMessageType,
   MessageType,
 } from './types.js';
