@@ -50,7 +50,7 @@ function fakeLockManager(): MockLockManager {
         _options: LockOptions,
         callback: (lock: Lock | null) => T | PromiseLike<T>
       ): Promise<T> => {
-        // A browser runs the callback on a later task, never inside request(),
+        // A browser runs the callback on a later task. It does not run inside request(),
         // and frees the lock only when the callback's promise has settled.
         await new Promise<void>((resolve) => {
           setTimeout(resolve, 0);

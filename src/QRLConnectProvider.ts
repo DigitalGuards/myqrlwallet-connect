@@ -450,6 +450,10 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       this.cancelAllRequests(new Error('Connection to QRL Wallet lost'));
     });
 
+    this.connectionManager.on('disconnect_reason', (reason) => {
+      this.emitDisconnect(reason);
+    });
+
     this.connectionManager.on('session_not_restorable', () => {
       // The relay refused the stored pairing. Requests waiting on it can never
       // be answered. The disconnect event that follows carries the reason.
@@ -637,7 +641,10 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       // Re-arm the foreground-resume listeners in case a prior disconnect tore
       // them down and the dApp is re-pairing on this same provider instance.
       this.setupResumeListeners();
-      return await this.connectionManager.getConnectionURI();
+      const uri = await this.connectionManager.getConnectionURI();
+      // A refused restore that ended during the call tore the listeners down.
+      this.setupResumeListeners();
+      return uri;
     } catch (err) {
       this.releaseResumeListenersIfUnpaired();
       throw err;
@@ -1054,7 +1061,9 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       // before we rotate the socket. Wallet side sees instant disconnect.
       await this.connectionManager.resetForNewChannel();
       this.setupResumeListeners();
-      return await this.connectionManager.getConnectionURI();
+      const uri = await this.connectionManager.getConnectionURI();
+      this.setupResumeListeners();
+      return uri;
     } catch (err) {
       this.releaseResumeListenersIfUnpaired();
       throw err;

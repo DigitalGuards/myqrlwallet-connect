@@ -503,10 +503,29 @@ qrl.on('disconnect', async ({ code, message, reason }) => {
     return;
   }
 
+  if (reason === 'owned_by_another_tab') {
+    // Another tab owns the stored pairing and this tab leaves it alone. There is
+    // nothing here for an action to resume.
+    log(message, 'info');
+    updateStatus(ConnectionStatus.DISCONNECTED);
+    if (activeProvider !== qrl) return;
+    userDisconnected = false;
+    showDisconnectedUI();
+    setStatus('yellow', message);
+    return;
+  }
+
   log(`Wallet disconnected: ${message} (${code})`, 'error');
   updateStatus(ConnectionStatus.DISCONNECTED);
 
   if (activeProvider !== qrl) return;
+
+  if (reason === 'wallet_away') {
+    // The pairing is intact: any action reopens it.
+    setStatus('yellow', 'Wallet app offline - an action (or opening MyQRLWallet) resumes it');
+    log('Wallet unreachable right now; session kept. Sending a request reopens the app.', 'info');
+    return;
+  }
 
   if (userDisconnected) {
     userDisconnected = false;

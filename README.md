@@ -286,14 +286,20 @@ memory-only session and require a fresh pairing after reload.
 The record also holds the dApp's ML-KEM public key for the channel. The relay
 requires every dApp join of a channel to present that key, so a restored
 session, `disconnect()`, `newConnection()` and the automatic rejoin all send it.
-A session stored by a version before 5.2.2 has no key. If the relay refuses it
-for that reason, the SDK drops it locally, emits `disconnect` with
-`reason: 'session_not_restorable'`, and is ready for `getConnectionURI()` or
-`newConnection()`. The other reasons are `wallet_away` (pairing kept, any request
-resumes it) and `owned_by_another_tab` (another tab owns the pairing; this tab
-touches nothing). Branch on `reason`, or on the `code` of
-`SessionNotRestorableError` and `SessionOwnedByAnotherTabError`; the message
-text is for display only.
+A session stored by a version before 5.3.0 has no key. If the relay refuses it
+for that reason, the SDK drops it locally, releases its Web Lock, emits
+`disconnect` with `reason: 'session_not_restorable'`, and is ready for
+`getConnectionURI()` or `newConnection()` on the same provider. The relay then
+never hears from this browser about the old channel. A wallet that is still
+joined ends its side on its own stale-session timer, and the relay removes the
+channel when it expires. The other reasons are `wallet_away` (pairing kept, any
+request resumes it) and `owned_by_another_tab` (another tab owns the pairing;
+this tab waits for the lock answer before it joins, closes or writes anything,
+and rejects with `SessionOwnedByAnotherTabError` when it is not granted). A
+`disconnect` event with a reason can arrive in a tab that was never connected.
+`statusChanged` fires only when the status changes. Branch on `reason`, or on
+the `code` of `SessionNotRestorableError` and `SessionOwnedByAnotherTabError`.
+The message text is for display only.
 
 Malformed handshake frames and ambiguous relay acknowledgements retire the
 affected pairing. A fresh QR starts a new key, channel, and request generation;
@@ -312,7 +318,7 @@ Recommended lifecycle:
 - Keep a single `QRLConnect` instance for the page lifetime
 - Use `newConnection()` when the user explicitly wants to pair a different wallet
 - Use `statusChanged` for UI state transitions instead of relying on internals
-- On a `disconnect` event, check `hasStoredSession()`: if a session is still stored the wallet is merely unreachable (revived by any request); only re-pair when it is gone
+- On a `disconnect` event, check `hasStoredSession()`: if a session is still stored the wallet is merely unreachable (revived by any request); only re-pair when it is gone. The exception is `reason: 'owned_by_another_tab'`: the stored session belongs to another tab, so do not re-pair from this tab
 - A `disconnect` event with `reason: 'session_not_restorable'` means the stored pairing was dropped; show the connect UI and pair again
 
 ## How the relay works

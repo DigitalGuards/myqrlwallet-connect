@@ -116,7 +116,7 @@ export interface LateResponse {
 /** EIP-1193 provider events */
 /**
  * Stable machine-readable reason attached to a `disconnect` event when the
- * cause is known. Match on this value, never on the message text.
+ * cause is known. Match on this value. The message text is for display only.
  *
  * - `session_not_restorable`: the stored pairing cannot be rejoined (the relay
  *   refused the stored channel). The SDK dropped it locally; call

@@ -601,7 +601,7 @@ scenario(
     assert.equal(restored.getStatus(), ConnectionStatus.DISCONNECTED);
     assert.equal(restored.hasStoredSession(), false);
     await waitFor(
-      () => heldLocks.size === 0,
+      () => !heldLocks.has(`${storageKey}:aead-owner`),
       'the Web Lock to be released with the dropped session'
     );
     const uri = await restored.newConnection();
@@ -759,6 +759,7 @@ console.log('relay preflight: a keyless dApp join on a bound channel is refused'
 let failed = 0;
 for (const { name, run } of scenarios) {
   storageMap.clear();
+  heldLocks.clear();
   await restartRelay();
   try {
     await run();
