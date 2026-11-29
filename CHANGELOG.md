@@ -67,6 +67,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pairing's account request. The caller gets the plain `disconnect` that a
   reset has always produced. The example also ignores a reasoned event that
   arrives after the provider has left the disconnected state.
+- The example no longer starts a second pairing from its `disconnect` handler
+  while its own `newConnection()`, `getConnectionURI()` or `disconnect()` call
+  is running. That second call rejected, the failure path reset the page, and
+  the page then skipped the account request of the new pairing: New Connection
+  ended with an empty account field. The relay flow of the example moved to
+  `example/relay-flow.js` and is tested through the real provider.
 - A tab that does not own the stored session no longer changes it.
   `disconnect()` and `newConnection()` wait for the lock answer before any join,
   close or storage write, including while the tab's own restore is still
@@ -118,6 +124,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again without a page reload.
 
 ### Compatibility
+
+- The provider events and call results of `newConnection()` while connected,
+  of `disconnect()` followed by `getConnectionURI()`, and of an app that calls
+  `getConnectionURI()` from its `disconnect` handler during its own
+  `newConnection()` are the same as in 5.2.1. The order of `statusChanged`,
+  `accountsChanged`, `disconnect` (plain, without a reason) and `connect` is
+  unchanged, `getConnectionURI()` inside the handler rejects with "Connection
+  lifecycle transition is already in progress" as before, the outer call
+  resolves, and `qrl_requestAccounts` reaches the wallet after the new pairing.
+  An app that reacts to that plain `disconnect` by starting a pairing, and
+  clears its own state when that second call fails, can strand its page without
+  an account request on 5.2.1 and on this version alike. The example did this
+  and is fixed (see Fixed). Such an app should ignore `disconnect` events while
+  its own `getConnectionURI()`, `newConnection()` or `disconnect()` call runs.
 
 - `getConnectionURI()` in a tab without ownership used to throw "This QRL
   Connect session is active in another browser tab". It now throws

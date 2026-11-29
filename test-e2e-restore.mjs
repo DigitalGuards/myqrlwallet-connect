@@ -245,6 +245,7 @@ class Wallet {
     const plain = JSON.parse(await this.kex.decryptMessage(message));
     if (plain.type === MessageType.TERMINATE) {
       this.terminated = true;
+      this.terminatedAt = Date.now();
       if (this.terminateDelayMs > 0) await sleep(this.terminateDelayMs);
       if (this.terminateReply) {
         // What the web wallet does with a dApp TERMINATE: it sends its own
