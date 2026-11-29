@@ -1,0 +1,583 @@
+/**
+ * E2E restore harness: a NEW SDK instance built from storage.
+ *
+ * test-e2e.mjs drives one in-memory provider, so a rejoin there reuses the key
+ * the same socket client already holds. A page reload or a browser restart
+ * builds a new instance from localStorage instead. This harness shares
+ * localStorage and Web Locks between instances (Node has neither), "kills" a
+ * tab the way a browser does (socket closed, lock released), and runs the real
+ * built SDK against the real relay.
+ *
+ * The relay must enforce the dApp key binding (a dApp join on a channel with a
+ * bound key must present that key). A preflight probe refuses to run against a
+ * relay build that does not.
+ *
+ * Run: npm run build && QRL_CONNECT_TEST_RELAY_MODULE=<file URL of relayServer.js> node test-e2e-restore.mjs
+ */
+
+import { createServer } from 'http';
+import assert from 'node:assert/strict';
+import { io as ioClient } from 'socket.io-client';
+
+const relayModule = process.env.QRL_CONNECT_TEST_RELAY_MODULE;
+if (!relayModule) {
+  throw new Error('Set QRL_CONNECT_TEST_RELAY_MODULE to the file URL of the built relayServer.js');
+}
+const { createRelayServer } = await import(relayModule);
+const {
+  QRLConnect,
+  ConnectionStatus,
+  KeyExchange,
+  KeyExchangeMessageType,
+  MessageType,
+  parseConnectionURI,
+} = await import('./dist/index.mjs');
+
+const PORT = 3002;
+const RELAY_URL = `http://localhost:${PORT}`;
+const WALLET_ADDRESS = `Q${'1'.repeat(128)}`;
+const TX_HASH = '0x3e306b5a5a37532e1734503f7d2427a86f2c992fbe471f5be403b9f734e661c5';
+const OTHER_ADDRESS = `Q${'2'.repeat(128)}`;
+const LEGACY_REASON = 'session_not_restorable';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitFor(predicate, what, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (predicate()) return;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await sleep(25);
+  }
+}
+
+// ── Browser shims shared by every "tab" in this process ─────────
+
+const storageMap = new Map();
+globalThis.localStorage = {
+  getItem: (key) => storageMap.get(key) ?? null,
+  setItem: (key, value) => {
+    storageMap.set(key, String(value));
+  },
+  removeItem: (key) => {
+    storageMap.delete(key);
+  },
+};
+
+const heldLocks = new Map();
+const lockManager = {
+  request(name, options, callback) {
+    if (options.ifAvailable && heldLocks.has(name)) return Promise.resolve(callback(null));
+    let kill;
+    const killed = new Promise((resolve) => {
+      kill = resolve;
+    });
+    heldLocks.set(name, kill);
+    return Promise.race([Promise.resolve(callback({ name, mode: 'exclusive' })), killed]).finally(
+      () => {
+        heldLocks.delete(name);
+      }
+    );
+  },
+};
+Object.defineProperty(globalThis.navigator, 'locks', { value: lockManager, configurable: true });
+
+/** A browser drops a tab's socket and its Web Locks when the page goes away. */
+function killTab(provider) {
+  const socket = provider.connectionManager.socketClient.socket;
+  if (socket) socket.disconnect();
+  for (const kill of [...heldLocks.values()]) kill();
+}
+
+// ── Relay ───────────────────────────────────────────────────────
+
+let relay;
+
+async function startRelay() {
+  const httpServer = createServer();
+  relay = createRelayServer(httpServer);
+  await new Promise((resolve) => httpServer.listen(PORT, resolve));
+}
+
+async function stopRelay() {
+  relay.destroy();
+  await new Promise((resolve) => {
+    relay.io.close(() => {
+      resolve();
+    });
+  });
+}
+
+/**
+ * The relay caps joins per address per minute and keeps every channel binding
+ * in memory, so each scenario (and each retry of a looped one) gets a fresh
+ * relay. A scenario that needs a relay restart mid-way calls it itself.
+ */
+async function restartRelay() {
+  await stopRelay();
+  await startRelay();
+}
+
+function rawSocket() {
+  return new Promise((resolve, reject) => {
+    const socket = ioClient(RELAY_URL, {
+      path: '/relay',
+      transports: ['websocket'],
+      reconnection: false,
+    });
+    socket.on('connect', () => {
+      resolve(socket);
+    });
+    socket.on('connect_error', reject);
+  });
+}
+
+function ack(socket, event, payload) {
+  return new Promise((resolve) => {
+    socket.emit(event, payload, resolve);
+  });
+}
+
+async function preflightRelayEnforcesBinding() {
+  const channelId = '00000000-0000-4000-8000-000000000001';
+  const key = Buffer.alloc(1184, 7).toString('base64');
+  const first = await rawSocket();
+  const second = await rawSocket();
+  try {
+    const bound = await ack(first, 'join_channel', {
+      channelId,
+      clientType: 'dapp',
+      publicKey: key,
+    });
+    assert.equal(bound.success, true, 'preflight: first keyed dApp join must succeed');
+    await ack(first, 'leave_channel', { channelId });
+    const keyless = await ack(second, 'join_channel', { channelId, clientType: 'dapp' });
+    assert.equal(
+      keyless.success,
+      false,
+      'preflight: relay accepted a keyless dApp join on a bound channel'
+    );
+    assert.match(String(keyless.error), /public key required/);
+  } finally {
+    first.disconnect();
+    second.disconnect();
+  }
+}
+
+// ── Wallet simulator ────────────────────────────────────────────
+
+class Wallet {
+  constructor({ closeOnTerminate, terminateDelayMs = 0 }) {
+    this.closeOnTerminate = closeOnTerminate;
+    this.terminateDelayMs = terminateDelayMs;
+    this.kex = new KeyExchange(false);
+    this.methods = [];
+    this.terminated = false;
+    this.chain = Promise.resolve();
+  }
+
+  async pair(dapp) {
+    const uri = await dapp.getConnectionURI();
+    const { cid, capability } = await parseConnectionURI(uri);
+    this.channelId = dapp.getChannelId();
+    this.socket = await rawSocket();
+    const join = await ack(this.socket, 'join_channel', {
+      channelId: this.channelId,
+      clientType: 'wallet',
+    });
+    assert.equal(join.success, true, `wallet join failed: ${join.error}`);
+    const pk = Uint8Array.from(Buffer.from(join.channelPublicKey, 'base64'));
+    const synack = await this.kex.receiveQR(cid, pk, capability);
+    capability.fill(0);
+    this.socket.on('message', (data) => {
+      this.chain = this.chain.then(() => this.onMessage(data)).catch(() => undefined);
+    });
+    const ackReceived = new Promise((resolve) => {
+      this.onAckFrame = resolve;
+    });
+    await ack(this.socket, 'message', {
+      id: this.channelId,
+      clientType: 'wallet',
+      message: synack,
+    });
+    await ackReceived;
+    await dapp.once_connected;
+  }
+
+  async send(plain) {
+    const message = await this.kex.encryptMessage(JSON.stringify(plain));
+    return ack(this.socket, 'message', { id: this.channelId, clientType: 'wallet', message });
+  }
+
+  async onMessage(data) {
+    const message = data?.message;
+    if (message?.type === KeyExchangeMessageType.ACK) {
+      await this.kex.onAck(message);
+      this.onAckFrame?.();
+      await this.send({
+        type: MessageType.WALLET_INFO,
+        accounts: [WALLET_ADDRESS],
+        chainId: '0x7e7e',
+      });
+      return;
+    }
+    if (typeof message !== 'string' || !this.kex.areKeysExchanged()) return;
+    const plain = JSON.parse(await this.kex.decryptMessage(message));
+    if (plain.type === MessageType.TERMINATE) {
+      this.terminated = true;
+      if (this.terminateDelayMs > 0) await sleep(this.terminateDelayMs);
+      if (this.closeOnTerminate)
+        await ack(this.socket, 'close_channel', { channelId: this.channelId });
+      return;
+    }
+    if (plain.type !== MessageType.JSONRPC) return;
+    this.methods.push(plain.method);
+    const result = plain.method === 'qrl_requestAccounts' ? [WALLET_ADDRESS] : TX_HASH;
+    await this.send({ type: MessageType.JSONRPC, jsonrpc: '2.0', id: plain.id, result });
+  }
+
+  async rejoin() {
+    const join = await ack(this.socket, 'join_channel', {
+      channelId: this.channelId,
+      clientType: 'wallet',
+    });
+    return join;
+  }
+
+  close() {
+    this.socket?.disconnect();
+  }
+}
+
+// ── Scenario plumbing ───────────────────────────────────────────
+
+let scenarioCounter = 0;
+
+function newDapp(storageKey, { autoReconnect = false } = {}) {
+  const dapp = new QRLConnect({
+    dappMetadata: { name: 'Restore harness', url: 'http://localhost/restore' },
+    relayUrl: RELAY_URL,
+    chainId: '0x7e7e',
+    autoReconnect,
+    announceProvider: false,
+    storageKey,
+  });
+  const events = { disconnect: [], errors: [] };
+  dapp.on('disconnect', (payload) => events.disconnect.push(payload));
+  dapp.on('message', (payload) => {
+    if (payload.type === 'error') events.errors.push(payload.data);
+  });
+  dapp.events = events;
+  dapp.once_connected = new Promise((resolve) => {
+    if (dapp.getStatus() === ConnectionStatus.CONNECTED) resolve();
+    dapp.on('statusChanged', (status) => {
+      if (status === ConnectionStatus.CONNECTED) resolve();
+    });
+  });
+  return dapp;
+}
+
+/** Pair a dApp with a wallet and authorize the account, so a session is persisted. */
+async function pairedSession({ closeOnTerminate = true, terminateDelayMs = 0 } = {}) {
+  const storageKey = `harness:${++scenarioCounter}`;
+  const dapp = newDapp(storageKey);
+  const wallet = new Wallet({ closeOnTerminate, terminateDelayMs });
+  await wallet.pair(dapp);
+  const accounts = await dapp.request({ method: 'qrl_requestAccounts' });
+  assert.deepEqual(accounts, [WALLET_ADDRESS]);
+  assert.equal(dapp.hasStoredSession(), true, 'a paired session must be persisted');
+  return { dapp, wallet, storageKey };
+}
+
+async function reload(old, storageKey) {
+  killTab(old);
+  const next = newDapp(storageKey, { autoReconnect: true });
+  return next;
+}
+
+async function walletSeesTombstone(wallet) {
+  wallet.socket.emit('leave_channel', { channelId: wallet.channelId });
+  const join = await wallet.rejoin();
+  return join.terminated === true;
+}
+
+const scenarios = [];
+const scenario = (name, run) => scenarios.push({ name, run });
+
+scenario('reload restores the session and reaches CONNECTED', async () => {
+  const { dapp, wallet, storageKey } = await pairedSession();
+  const restored = await reload(dapp, storageKey);
+  await waitFor(
+    () => restored.getStatus() === ConnectionStatus.CONNECTED,
+    'restored dApp to be CONNECTED'
+  );
+  assert.equal(restored.isPaired(), true);
+  assert.deepEqual(restored.events.errors, []);
+  wallet.close();
+});
+
+scenario('restore, then a request round-trips through the wallet', async () => {
+  const { dapp, wallet, storageKey } = await pairedSession();
+  const restored = await reload(dapp, storageKey);
+  await waitFor(
+    () => restored.getStatus() === ConnectionStatus.CONNECTED,
+    'restored dApp to be CONNECTED'
+  );
+  const hash = await restored.request({
+    method: 'qrl_sendTransaction',
+    params: [{ from: WALLET_ADDRESS, to: OTHER_ADDRESS, value: '0x1' }],
+  });
+  assert.equal(hash, TX_HASH);
+  wallet.close();
+});
+
+scenario('restore, then disconnect() retires the relay channel', async () => {
+  const { dapp, wallet, storageKey } = await pairedSession();
+  const restored = await reload(dapp, storageKey);
+  await waitFor(
+    () => restored.getStatus() === ConnectionStatus.CONNECTED,
+    'restored dApp to be CONNECTED'
+  );
+  await restored.disconnect();
+  assert.equal(restored.hasStoredSession(), false);
+  await waitFor(() => wallet.terminated, 'wallet to receive TERMINATE');
+  assert.equal(await walletSeesTombstone(wallet), true, 'relay channel must be tombstoned');
+  wallet.close();
+});
+
+scenario('restore, then newConnection() pairs a fresh channel', async () => {
+  const { dapp, wallet, storageKey } = await pairedSession();
+  const oldChannel = dapp.getChannelId();
+  const restored = await reload(dapp, storageKey);
+  await waitFor(
+    () => restored.getStatus() === ConnectionStatus.CONNECTED,
+    'restored dApp to be CONNECTED'
+  );
+  const uri = await restored.newConnection();
+  assert.match(uri, /^qrlconnect:\/\/\?q=/);
+  assert.notEqual(restored.getChannelId(), oldChannel);
+  assert.equal(await walletSeesTombstone(wallet), true, 'previous channel must be tombstoned');
+  wallet.close();
+});
+
+scenario('restore with the wallet absent, then disconnect() ends cleanly', async () => {
+  const { dapp, wallet, storageKey } = await pairedSession();
+  wallet.close();
+  await sleep(100);
+  const restored = await reload(dapp, storageKey);
+  await waitFor(
+    () => restored.getStatus() === ConnectionStatus.WAITING,
+    'restored dApp to wait for the wallet'
+  );
+  await restored.disconnect();
+  assert.equal(restored.hasStoredSession(), false);
+  assert.equal(restored.getStatus(), ConnectionStatus.DISCONNECTED);
+});
+
+scenario('restore with the wallet absent, then newConnection() works at once', async () => {
+  const { dapp, wallet, storageKey } = await pairedSession();
+  wallet.close();
+  await sleep(100);
+  const restored = await reload(dapp, storageKey);
+  await waitFor(
+    () => restored.getStatus() === ConnectionStatus.WAITING,
+    'restored dApp to wait for the wallet'
+  );
+  const uri = await restored.newConnection();
+  assert.match(uri, /^qrlconnect:\/\/\?q=/);
+});
+
+scenario(
+  'request on a restored page whose join was still pending revives the session',
+  async () => {
+    const { dapp, wallet, storageKey } = await pairedSession();
+    const restored = await reload(dapp, storageKey);
+    const hash = await restored.request({
+      method: 'qrl_sendTransaction',
+      params: [{ from: WALLET_ADDRESS, to: OTHER_ADDRESS, value: '0x1' }],
+    });
+    assert.equal(hash, TX_HASH);
+    wallet.close();
+  }
+);
+
+const DELAYS_MS = [0, 5, 20, 50, 100, 200, 400, 700];
+
+for (const closeOnTerminate of [true, false]) {
+  const wallet = closeOnTerminate
+    ? 'wallet closes the channel on TERMINATE'
+    : 'wallet only reads TERMINATE';
+  scenario(
+    `no reload: disconnect() right after a locally refused request, 8 tries, ${wallet}`,
+    async () => {
+      for (let attempt = 1; attempt <= 8; attempt++) {
+        await restartRelay();
+        const { dapp, wallet: peer } = await pairedSession({
+          closeOnTerminate,
+          terminateDelayMs: DELAYS_MS[attempt - 1],
+        });
+        await assert.rejects(
+          dapp.request({ method: 'qrl_signMessage', params: [OTHER_ADDRESS, '0x00'] }),
+          /not the authorized account/
+        );
+        await dapp.disconnect().catch((err) => {
+          throw new Error(`attempt ${attempt}: disconnect() failed: ${err.message}`);
+        });
+        assert.equal(dapp.hasStoredSession(), false);
+        peer.close();
+      }
+    }
+  );
+}
+
+scenario(
+  'restore, a locally refused request, then disconnect() retires the relay channel',
+  async () => {
+    const { dapp, wallet, storageKey } = await pairedSession();
+    const restored = await reload(dapp, storageKey);
+    await assert.rejects(
+      restored.request({ method: 'qrl_signMessage', params: [OTHER_ADDRESS, '0x00'] }),
+      /not the authorized account/
+    );
+    await restored.disconnect();
+    assert.equal(restored.hasStoredSession(), false);
+    assert.equal(await walletSeesTombstone(wallet), true, 'relay channel must be tombstoned');
+    wallet.close();
+  }
+);
+
+scenario(
+  'no reload: disconnect() without any refused request, 8 tries, wallet closes on TERMINATE',
+  async () => {
+    for (let attempt = 1; attempt <= 8; attempt++) {
+      await restartRelay();
+      const { dapp, wallet } = await pairedSession({ closeOnTerminate: true });
+      await dapp.disconnect().catch((err) => {
+        throw new Error(`attempt ${attempt}: disconnect() failed: ${err.message}`);
+      });
+      wallet.close();
+    }
+  }
+);
+
+scenario(
+  'two tabs: the second tab does not take over the stream and the first keeps working',
+  async () => {
+    const { dapp, wallet, storageKey } = await pairedSession();
+    const second = newDapp(storageKey, { autoReconnect: true });
+    await sleep(300);
+    assert.notEqual(second.getStatus(), ConnectionStatus.CONNECTED);
+    const hash = await dapp.request({
+      method: 'qrl_sendTransaction',
+      params: [{ from: WALLET_ADDRESS, to: OTHER_ADDRESS, value: '0x1' }],
+    });
+    assert.equal(hash, TX_HASH);
+    assert.equal(dapp.getStatus(), ConnectionStatus.CONNECTED);
+    wallet.close();
+  }
+);
+
+scenario(
+  'two tabs: disconnect() in the second tab leaves the first tab session intact',
+  async () => {
+    const { dapp, wallet, storageKey } = await pairedSession();
+    const second = newDapp(storageKey, { autoReconnect: true });
+    await sleep(300);
+    await second.disconnect().catch(() => undefined);
+    assert.equal(dapp.hasStoredSession(), true, 'the owning tab keeps its stored session');
+    const hash = await dapp.request({
+      method: 'qrl_sendTransaction',
+      params: [{ from: WALLET_ADDRESS, to: OTHER_ADDRESS, value: '0x1' }],
+    });
+    assert.equal(hash, TX_HASH);
+    wallet.close();
+  }
+);
+
+/** Rewrite the stored record as an earlier SDK version wrote it (no dApp key). */
+function downgradeStoredRecord(storageKey) {
+  const record = JSON.parse(storageMap.get(storageKey));
+  for (const key of Object.keys(record)) {
+    if (/public/i.test(key)) delete record[key];
+  }
+  storageMap.set(storageKey, JSON.stringify(record));
+}
+
+scenario(
+  'earlier-version record on a relay with the key bound: dropped with a coded reason',
+  async () => {
+    const { dapp, wallet, storageKey } = await pairedSession();
+    downgradeStoredRecord(storageKey);
+    const restored = await reload(dapp, storageKey);
+    await waitFor(
+      () => restored.events.disconnect.length > 0,
+      'a disconnect event for the unrestorable session'
+    );
+    assert.equal(restored.events.disconnect[0].reason, LEGACY_REASON);
+    assert.equal(restored.getStatus(), ConnectionStatus.DISCONNECTED);
+    assert.equal(restored.hasStoredSession(), false);
+    const uri = await restored.newConnection();
+    assert.match(uri, /^qrlconnect:\/\/\?q=/);
+    wallet.close();
+  }
+);
+
+scenario(
+  'earlier-version record on a relay with the key bound: disconnect() ends cleanly',
+  async () => {
+    const { dapp, wallet, storageKey } = await pairedSession();
+    downgradeStoredRecord(storageKey);
+    const restored = await reload(dapp, storageKey);
+    await restored.disconnect();
+    assert.equal(restored.hasStoredSession(), false);
+    assert.equal(restored.getStatus(), ConnectionStatus.DISCONNECTED);
+    const uri = await restored.newConnection();
+    assert.match(uri, /^qrlconnect:\/\/\?q=/);
+    wallet.close();
+  }
+);
+
+scenario(
+  'earlier-version record, relay restarted (no key bound): the old behaviour still restores',
+  async () => {
+    const { dapp, wallet, storageKey } = await pairedSession();
+    downgradeStoredRecord(storageKey);
+    killTab(dapp);
+    wallet.close();
+    await restartRelay();
+    const restored = newDapp(storageKey, { autoReconnect: true });
+    await waitFor(
+      () => restored.getStatus() === ConnectionStatus.WAITING,
+      'restore against the fresh relay'
+    );
+    assert.equal(restored.hasStoredSession(), true);
+    assert.equal(restored.events.disconnect.length, 0);
+  }
+);
+
+// ── Run ─────────────────────────────────────────────────────────
+
+const TIMEOUT = setTimeout(() => {
+  console.error('E2E RESTORE HARNESS TIMED OUT after 240s');
+  process.exit(1);
+}, 240000);
+
+await startRelay();
+await preflightRelayEnforcesBinding();
+console.log('relay preflight: a keyless dApp join on a bound channel is refused');
+
+let failed = 0;
+for (const { name, run } of scenarios) {
+  storageMap.clear();
+  await restartRelay();
+  try {
+    await run();
+    console.log(`PASS ${name}`);
+  } catch (err) {
+    failed++;
+    console.log(`FAIL ${name}\n     ${String(err.message).split('\n')[0]}`);
+  }
+}
+clearTimeout(TIMEOUT);
+console.log(`\n${scenarios.length - failed} passed, ${failed} failed`);
+process.exit(failed === 0 ? 0 : 1);
