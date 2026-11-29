@@ -457,6 +457,9 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
     this.connectionManager.on('session_not_restorable', () => {
       // The relay refused the stored pairing. Requests waiting on it can never
       // be answered. The disconnect event that follows carries the reason.
+      // A reset or disconnect in flight has cancelled the requests already and
+      // owns the listeners and the events.
+      if (this.lifecycleTransition !== null) return;
       this.cancelAllRequests(new SessionNotRestorableError());
       this.clearAllInflight();
       // The dropped pairing must not be woken by a later focus or online event.
@@ -478,6 +481,12 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   }
 
   private emitDisconnect(reason: DisconnectReason | null): void {
+    // While this provider resets (newConnection, getConnectionURI) or
+    // disconnects, the caller already chose to leave the old pairing. Its
+    // refusal is no news, and a reasoned event arriving in the middle of the
+    // new pairing would make an app reset a page that is pairing. The caller
+    // gets the plain disconnect that a reset has always produced.
+    if (this.lifecycleTransition !== null && reason === 'session_not_restorable') reason = null;
     this.emit(
       'disconnect',
       reason === 'session_not_restorable'

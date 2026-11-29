@@ -297,7 +297,7 @@ request resumes it) and `owned_by_another_tab` (another tab owns the pairing;
 this tab waits for the lock answer before it joins, closes or writes anything,
 and rejects with `SessionOwnedByAnotherTabError` when it is not granted). A
 `disconnect` event with a reason can arrive in a tab that was never connected.
-`statusChanged` fires only when the status changes. Branch on `reason`, or on
+`statusChanged` fires only when the status changes. While `newConnection()`, `getConnectionURI()` or `disconnect()` is running, a `session_not_restorable` refusal produces the plain `disconnect` event without a reason. Branch on `reason`, or on
 the `code` of `SessionNotRestorableError` and `SessionOwnedByAnotherTabError`.
 The message text is for display only.
 

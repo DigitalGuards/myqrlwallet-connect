@@ -53,6 +53,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session and the tab's ownership are kept, the call rejects with "Unable to
   retire the relay channel" (or "...previous relay channel"), and a later
   `disconnect()` can still tombstone the channel.
+- `disconnect()` and `newConnection()` no longer fail with "Unable to retire the
+  relay channel" when the wallet answers the dApp's TERMINATE with its own
+  TERMINATE and a leave. The wallet's goodbye used to reach the dApp while its
+  own close was in flight, tear the socket down with the pending acknowledgement
+  and abort the retirement. A goodbye that arrives during a retirement is now
+  left to the retirement, which still ends with the relay tombstone, and it
+  counts as nothing left to retire when the wallet ended its side.
+- A `session_not_restorable` refusal that is delivered while `newConnection()`,
+  `getConnectionURI()` or `disconnect()` is running no longer produces a
+  reasoned `disconnect` event. The caller already chose to leave the old
+  pairing, and an app that reset its page on that event cancelled the new
+  pairing's account request. The caller gets the plain `disconnect` that a
+  reset has always produced. The example also ignores a reasoned event that
+  arrives after the provider has left the disconnected state.
 - A tab that does not own the stored session no longer changes it.
   `disconnect()` and `newConnection()` wait for the lock answer before any join,
   close or storage write, including while the tab's own restore is still

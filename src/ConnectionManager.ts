@@ -402,6 +402,8 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   private readonly sessionOwnership: SessionOwnership | null;
   private persistenceBroken = false;
   private lifecycleEpoch = 0;
+  // Retirements of a relay channel in progress (disconnect, reset).
+  private retirementsRunning = 0;
   private disconnectReason: DisconnectReason | null = null;
   // Counts the times a session ended under a running retirement: the relay
   // reported the channel closed (a 'close' event or a tombstone on join), or the
@@ -1320,12 +1322,14 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     else if (!(await this.mayChangeStoredSession())) this.refuseNotOwner();
     const endsBefore = this.sessionEndsObserved;
     let retirement: { hadRelayChannel: boolean; alreadyRetired: boolean };
+    this.retirementsRunning++;
     try {
       retirement = await this.prepareRelayChannelForRetirement();
     } catch (err) {
       // A session that ended under the join (dropped, or reported terminated)
       // has nothing left to retire.
       if (this.sessionEndsObserved === endsBefore) {
+        this.retirementsRunning--;
         // A transient failure (network, timeout, a live participant): keep the
         // stored session and the tab's ownership so a later attempt can retire it.
         throw new Error('Unable to retire the previous relay channel', { cause: err });
@@ -1340,6 +1344,8 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       }
     } catch (err) {
       logError('ConnectionManager', 'Failed to tombstone reset channel:', err);
+    } finally {
+      this.retirementsRunning--;
     }
     // The wallet may answer our TERMINATE by closing the channel first. The
     // relay then tears this socket down on its close event, our own close finds
@@ -1391,6 +1397,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       this.keyExchange !== null;
     let relayRetired = false;
     const endsBefore = this.sessionEndsObserved;
+    this.retirementsRunning++;
     try {
       const retirement = await this.prepareRelayChannelForRetirement();
       hadRelayChannel = retirement.hadRelayChannel;
@@ -1401,6 +1408,8 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       }
     } catch (err) {
       logError('ConnectionManager', 'Failed to tombstone disconnected channel:', err);
+    } finally {
+      this.retirementsRunning--;
     }
     // See resetForNewChannel(): the wallet's own close can win the race.
     if (!relayRetired && this.sessionEndsObserved !== endsBefore) relayRetired = true;
@@ -1706,6 +1715,15 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       }
 
       case MessageType.TERMINATE: {
+        if (this.retirementsRunning > 0) {
+          // The wallet answers our own TERMINATE with its goodbye while this
+          // tab is retiring the channel. The retirement tears everything down
+          // itself and still has its close in flight, so the goodbye must not
+          // abort it. A wallet that ended its side leaves nothing to retire.
+          log('ConnectionManager', 'Wallet goodbye during our retirement');
+          this.sessionEndsObserved++;
+          break;
+        }
         log('ConnectionManager', 'Received terminate from wallet');
         // Also create the durable relay tombstone. If localStorage cannot be
         // invalidated, a later reload is still unable to resume this channel.

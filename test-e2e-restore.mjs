@@ -723,6 +723,39 @@ const WALLET_TERMINATE_CASES = [
   ['after the dApp has finished', {}, 1500],
 ];
 
+scenario(
+  'earlier-version record: newConnection() at 0, 5, 20, 60 and 150 ms after load pairs, with no reasoned disconnect and a working request',
+  async () => {
+    for (const delayMs of [0, 5, 20, 60, 150]) {
+      await restartRelay();
+      const { dapp, wallet, storageKey } = await pairedSession();
+      downgradeStoredRecord(storageKey);
+      killTab(dapp);
+      const restored = newDapp(storageKey, { autoReconnect: true });
+      if (delayMs > 0) await sleep(delayMs);
+      const connects = [];
+      restored.on('connect', () => connects.push(1));
+      // A refusal that arrived before the click is news and is delivered; only
+      // events from the click on belong to the pairing in flight.
+      const eventsBeforeClick = restored.events.disconnect.length;
+      const uri = await restored.newConnection();
+      const fresh = new Wallet({ closeOnTerminate: true });
+      await fresh.pair(restored, uri);
+      assert.deepEqual(await restored.request({ method: 'qrl_requestAccounts' }), [WALLET_ADDRESS]);
+      assert.equal(connects.length, 1, `connect fires once (delay ${delayMs} ms)`);
+      assert.equal(
+        restored.events.disconnect
+          .slice(eventsBeforeClick)
+          .some((event) => event.reason !== undefined),
+        false,
+        `no reasoned disconnect after the click (delay ${delayMs} ms): ${JSON.stringify(restored.events.disconnect)}`
+      );
+      wallet.close();
+      fresh.close();
+    }
+  }
+);
+
 for (const [when, delays, replyDelayMs] of WALLET_TERMINATE_CASES) {
   for (const call of ['disconnect', 'newConnection']) {
     scenario(

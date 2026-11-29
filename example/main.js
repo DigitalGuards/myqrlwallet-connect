@@ -36,7 +36,7 @@ import {
   defineQrlApprovalHint,
 } from '@qrlwallet/connect-ui/approval';
 import QRCode from 'qrcode';
-import { canonicalChainId, makeTypedDemoPayload, parseQuanta } from './demo-utils.js';
+import { canonicalChainId, makeTypedDemoPayload, parseQuanta, planDisconnect } from './demo-utils.js';
 
 // ─── Config ──────────────────────────────────────────────
 // Local dev override: set VITE_RELAY_URL before `vite` (e.g. via
@@ -490,25 +490,27 @@ qrl.on('connect', ({ chainId }) => {
 });
 
 qrl.on('disconnect', async ({ code, message, reason }) => {
-  if (reason === 'session_not_restorable') {
-    // The relay refused the stored pairing and the SDK already dropped it.
-    // Nothing is left to retire: show the picker so the user can pair again
-    // without reloading the page.
-    log(message, 'info');
-    updateStatus(ConnectionStatus.DISCONNECTED);
-    if (activeProvider !== qrl) return;
-    userDisconnected = false;
-    showDisconnectedUI();
-    setStatus('yellow', message);
+  const plan = planDisconnect({
+    reason,
+    relayActive: activeProvider === qrl,
+    status: qrl.getStatus(),
+    userDisconnected,
+    hasStoredSession: qrl.hasStoredSession(),
+  });
+
+  if (plan === 'ignore') {
+    // The reason belongs to a connection that a new pairing has replaced.
+    log(`Ignoring "${message}": a new pairing is in progress.`, 'info');
     return;
   }
 
-  if (reason === 'owned_by_another_tab') {
-    // Another tab owns the stored pairing and this tab leaves it alone. There is
-    // nothing here for an action to resume.
+  if (plan === 'show-not-restorable' || plan === 'show-owned-elsewhere') {
+    // Not restorable: the SDK already dropped the pairing, so show the picker
+    // and let the user pair again without reloading the page. Owned elsewhere:
+    // another tab owns the pairing and this tab leaves it alone, so nothing here
+    // can resume it.
     log(message, 'info');
     updateStatus(ConnectionStatus.DISCONNECTED);
-    if (activeProvider !== qrl) return;
     userDisconnected = false;
     showDisconnectedUI();
     setStatus('yellow', message);
@@ -518,34 +520,26 @@ qrl.on('disconnect', async ({ code, message, reason }) => {
   log(`Wallet disconnected: ${message} (${code})`, 'error');
   updateStatus(ConnectionStatus.DISCONNECTED);
 
-  if (activeProvider !== qrl) return;
+  if (plan === 'status-only') return;
 
-  if (reason === 'wallet_away') {
-    // The pairing is intact: any action reopens it.
+  if (plan === 'show-offline-hint') {
+    // The pairing is intact (the reconnect probe gave up on an absent wallet):
+    // any action revives it - the request is relay-buffered and, on mobile,
+    // deep-links the wallet app awake. Do NOT rotate to a fresh pairing here:
+    // that would orphan the wallet side's session.
     setStatus('yellow', 'Wallet app offline - an action (or opening MyQRLWallet) resumes it');
     log('Wallet unreachable right now; session kept. Sending a request reopens the app.', 'info');
     return;
   }
 
-  if (userDisconnected) {
+  if (plan === 'show-disconnected') {
     userDisconnected = false;
     showDisconnectedUI();
     return;
   }
 
-  // The SDK also surfaces DISCONNECTED when its reconnect probe gave up on
-  // an absent wallet (app closed or asleep). The session is still stored and
-  // any action revives it - the request is relay-buffered and, on mobile,
-  // deep-links the wallet app awake. Do NOT rotate to a fresh pairing here:
-  // that would orphan the wallet side's session. Only a wallet-initiated
-  // terminate (which clears the stored session) falls through to re-pair.
-  if (qrl.hasStoredSession()) {
-    setStatus('yellow', 'Wallet app offline - an action (or opening MyQRLWallet) resumes it');
-    log('Wallet unreachable right now; session kept. Sending a request reopens the app.', 'info');
-    return;
-  }
-
-  // Wallet-initiated disconnect: auto-regenerate QR so user can reconnect.
+  // Wallet-initiated disconnect (a terminate cleared the stored session):
+  // auto-regenerate QR so user can reconnect.
   // Hide the picker - we know the user just had a relay session, so the QR
   // is the right thing to show, not a wallet picker on top of it.
   showDisconnectedUI();
