@@ -841,31 +841,35 @@ describe('ConnectionManager desync teardown', () => {
       expect(socket.confirmDelivery).not.toHaveBeenCalled();
     });
 
-    it.each([
+    interface ListEntry {
+      n?: number;
+      epoch?: string;
+      id?: string;
+      clientType?: string;
+    }
+
+    it.each<[string, ListEntry[]]>([
       ['a number at or below through', [{ n: 3 }]],
       ['numbers out of order', [{ n: 6 }, { n: 5 }]],
       ['a repeated number', [{ n: 5 }, { n: 5 }]],
       ['another epoch', [{ n: 5, epoch: 'other-epoch' }]],
       ['another channel', [{ n: 5, id: 'another-channel' }]],
       ['the dApp role', [{ n: 5, clientType: 'dapp' }]],
-      ['an entry without numbering', [{ n: 5 }, { n: 0 }]],
+      ['an entry without numbering', [{ n: 5 }, {}]],
     ])('rejects a join list with %s as a whole', async (_name, entries) => {
       const { cm, socket, kex } = await pairedManager();
       kex.decryptMessage.mockResolvedValue(response('req-1'));
       ack(socket, cm, 3);
 
       const list = entries.map((entry) => {
-        const base = numbered(cm, entry.n, entry.epoch ?? EPOCH);
-        const withRole = {
-          ...base,
-          ...('clientType' in entry ? { clientType: entry.clientType } : {}),
-          ...('id' in entry ? { id: entry.id } : {}),
-        };
-        if (entry.n === 0) {
-          const { deliveryEpoch: _e, deliveryNumber: _n, ...plain } = withRole;
-          return plain;
+        const envelope: Record<string, unknown> = { ...walletCiphertext(cm) };
+        if (entry.n !== undefined) {
+          envelope.deliveryEpoch = entry.epoch ?? EPOCH;
+          envelope.deliveryNumber = entry.n;
         }
-        return withRole;
+        if (entry.id !== undefined) envelope.id = entry.id;
+        if (entry.clientType !== undefined) envelope.clientType = entry.clientType;
+        return envelope;
       });
       const taken = socket.hooks?.onJoinAck(cm.getChannelId(), { epoch: EPOCH, through: 3 }, list);
       await new Promise((resolve) => setTimeout(resolve, 20));
