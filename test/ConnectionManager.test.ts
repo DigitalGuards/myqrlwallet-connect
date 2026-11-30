@@ -703,7 +703,10 @@ describe('ConnectionManager desync teardown', () => {
     });
 
     it('lets a failed open consume its number, counts it as before and confirms it', async () => {
+      const writes: string[] = [];
+      stubStorage(writes);
       const { cm, socket, kex } = await pairedManager();
+      writes.length = 0;
       kex.decryptMessage.mockRejectedValueOnce(new Error('AEAD tag failed'));
       const terminated = vi.fn();
       cm.on('session_terminated', terminated);
@@ -719,6 +722,8 @@ describe('ConnectionManager desync teardown', () => {
 
       expect(kex.decryptMessage).toHaveBeenCalledOnce();
       expect(terminated).not.toHaveBeenCalled();
+      // A failed open changed no stored state: it is confirmed at once, no write.
+      expect(writes).toEqual([]);
     });
 
     it('confirms a handshake-phase envelope that opens nothing', async () => {
@@ -811,8 +816,11 @@ describe('ConnectionManager desync teardown', () => {
       // The checkpoint is still awaiting: a rejoin now claims the previous number.
       expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: EPOCH, last: 4 });
       expect(socket.confirmDelivery).not.toHaveBeenCalled();
-      // The filter already counts the frame, so a repeat is dropped.
+      // The filter already counts the frame, so a repeat is dropped, and the repeat
+      // confirms nothing while the write of the frame is still awaiting.
       socket.emit('message', numbered(cm, 5));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(socket.confirmDelivery).not.toHaveBeenCalled();
 
       finishExport();
       await vi.waitFor(() => {
