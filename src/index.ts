@@ -7,6 +7,7 @@ export { SocketClient, RelayJoinRefusedError, type RelayJoinRefusalCode } from '
 export {
   type DAppMetadata,
   type DAppSession,
+  type PendingApproval,
   type PendingRequest,
   type JsonRpcRequest,
   type JsonRpcResponse,

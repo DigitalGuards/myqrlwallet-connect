@@ -549,6 +549,50 @@ describe('KeyExchange v3', () => {
       await expect(dapp.decryptMessage(m1 ?? '')).rejects.toThrow();
     });
 
+    it('opens a frame sealed for number N only when the expected number is within 4 below N', async () => {
+      await establish();
+      const sent = await walletSends(10);
+      const frame9 = sent[8] ?? '';
+
+      // Expected 4: N=9 is 5 ahead, beyond the window.
+      for (let i = 1; i <= 3; i++) await dapp.decryptMessage(sent[i - 1] ?? '');
+      expect(recvSeqOf(dapp)).toBe(4);
+      await expect(dapp.decryptMessage(frame9)).rejects.toThrow();
+      expect(recvSeqOf(dapp)).toBe(4);
+
+      // Expected 5: N=9 is exactly 4 ahead.
+      await dapp.decryptMessage(sent[3] ?? '');
+      const skipped = vi.fn();
+      await expect(dapp.decryptMessage(frame9, skipped)).resolves.toBe('m9');
+      expect(skipped).toHaveBeenCalledExactlyOnceWith(4);
+
+      // Expected 10: N=9 is old.
+      await expect(dapp.decryptMessage(frame9)).rejects.toThrow();
+      expect(recvSeqOf(dapp)).toBe(10);
+    });
+
+    it('ends without a commit when the session is reset between two trial opens', async () => {
+      await establish();
+      const [, m2] = await walletSends(2);
+      const realDecrypt = globalThis.crypto.subtle.decrypt.bind(globalThis.crypto.subtle);
+      const decrypt = vi
+        .spyOn(globalThis.crypto.subtle, 'decrypt')
+        .mockImplementationOnce(async (...args: Parameters<SubtleCrypto['decrypt']>) => {
+          // The first trial (number 1) is about to fail; the session goes away.
+          dapp.reset();
+          return realDecrypt(...args);
+        });
+      const skipped = vi.fn();
+
+      await expect(dapp.decryptMessage(m2 ?? '', skipped)).rejects.toThrow(
+        'session changed while decrypting'
+      );
+
+      decrypt.mockRestore();
+      expect(skipped).not.toHaveBeenCalled();
+      expect(dapp.getSession()).toBeNull();
+    });
+
     it('checkpoints the advanced counter in the persisted session', async () => {
       await establish();
       const [, , m3] = await walletSends(3);
@@ -625,7 +669,8 @@ describe('KeyExchange v3', () => {
         dapp.decryptMessage(sent[1] ?? ''),
       ]);
 
-      expect(results.filter((r) => r.status === 'fulfilled').length).toBeGreaterThanOrEqual(1);
+      // m2 commits first (number 2), then m3 (number 3): both open, no skip.
+      expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled']);
       expect(recvSeqOf(dapp)).toBe(4);
     });
   });

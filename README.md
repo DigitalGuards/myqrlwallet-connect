@@ -157,7 +157,7 @@ The main class. Creates a connection manager and EIP-1193 provider.
 | `chainChanged`    | `string`            | Chain switched                                   |
 | `statusChanged`   | `ConnectionStatus`  | Intermediate lifecycle states (see values below) |
 | `connection_lost` | (none)              | Emitted after 5 failed reconnection attempts     |
-| `message_gap`     | `{ skipped }`       | Wallet messages never reached this page (see below) |
+| `message_gap`     | `{ skipped, pendingApprovals }` | Wallet messages never reached this page (see below) |
 
 #### `ConnectionStatus` values
 
@@ -213,46 +213,45 @@ challenge with `qrl_signMessage` and verify it with `verifyMessageForSigner`.
 ## Lost wallet messages
 
 The relay hands a message to the dApp's socket without waiting for the dApp to
-confirm it. A message handed to a socket that is closing (a page reload within
-a fraction of a second, a network that dropped before the relay noticed) never
-reaches the page. The SDK reads the next wallet message even when up to 4
-messages before it were lost, so the session keeps working. A gap of 5 or more
-lost messages still ends the session as before. After every rejoin of the channel
-the SDK sends one `qrl_accounts` read to the wallet, so a gap shows within one
-round trip of the rejoin even when the wallet sends nothing else.
+confirm it, and keeps none for a socket it still believes in. A message handed
+to a socket that is closing (a page reload within a fraction of a second, a
+network that dropped before the relay noticed, which takes the production relay
+up to about 24 s: ping every 4 s, 20 s to answer) never reaches the page. The
+SDK reads the next wallet message even when up to 4 messages before it were
+lost, so the session keeps working. A gap of 5 or more lost messages still ends
+the session as before. The SDK finds a gap only when the wallet sends its next
+message. Until then a lost answer to an approval stays pending.
 
-The lost messages went to a socket that closed before the page's latest channel
-join (a reconnect, or the restore after a reload). A request sent after that
-join cannot have its answer among them, so the SDK leaves it alone. When the
-SDK detects a gap it does three things, and resends nothing:
+When the SDK finds a gap it resends nothing and does this:
 
-- It emits `message_gap` with `{ skipped }`, the number of lost messages.
-- It rejects every request that was sent before the latest join, except the one
-  the message that revealed the gap answers, with `ResponseLostError`. The
-  wallet may have answered and acted. Check the chain (for a transaction, the
-  sender's nonce or the transaction by hash) before you ask again. If the
-  answer to a rejected approval-bound request (a transaction, a signature,
-  `qrl_requestAccounts`, a chain switch) still arrives, it is delivered as a
-  `late_response`. The answer to a rejected read is dropped.
-- It reports a request that an earlier page load left in flight (an
-  approval-bound request, kept across a reload) as a `late_response` with an
-  `error` whose `data` is `{ reason: 'response_lost', skipped }`, once. An
-  answer that still arrives is delivered as a second `late_response`.
+- It emits `message_gap` with `{ skipped, pendingApprovals }`. `pendingApprovals`
+  lists the approval-bound requests (a transaction, a signature,
+  `qrl_requestAccounts`, a chain switch) that are still pending, including those
+  of an earlier page load. Do not send such a request again: the wallet may still
+  be showing its prompt. Wait for its answer or its `late_response`, and for a
+  transaction check the chain (the sender's nonce or the transaction by hash)
+  before any new attempt. Accounts and chain may be stale after a gap, because a
+  lost `wallet_info` is not replayed.
+- It rejects a pending read request, except the one the message that revealed the
+  gap answers, with `ResponseLostError`. A read is safe to ask again. The late
+  answer to a rejected read is dropped.
+- An approval-bound request is never rejected for a gap. It stays pending until
+  its answer or its timeout, and the next approval-bound request waits behind it.
 
 ```typescript
 import { ResponseLostError } from '@qrlwallet/connect';
 
-provider.on('message_gap', ({ skipped }) => {
-  // A lost wallet_info or chain change is not replayed: re-read the accounts and
-  // the chain here if the page depends on them.
+provider.on('message_gap', ({ skipped, pendingApprovals }) => {
+  // Tell the user that an approval is still pending: pendingApprovals.
+  // Re-read the accounts and the chain if the page depends on them.
 });
 
 try {
-  await provider.request({ method: 'qrl_sendTransaction', params: [tx] });
+  await provider.request({ method: 'qrl_getBalance', params: [account, 'latest'] });
 } catch (error) {
   if (error instanceof ResponseLostError) {
     // error.code === 'response_lost', error.method, error.skipped
-    await checkTheChainBeforeSendingAgain();
+    // A read: ask again.
   }
 }
 ```

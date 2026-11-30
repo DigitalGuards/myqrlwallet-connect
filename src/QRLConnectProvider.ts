@@ -22,6 +22,7 @@ import { randomUuid } from './crypto/primitives.js';
 import {
   type DisconnectReason,
   type JsonRpcResponse,
+  type PendingApproval,
   type PendingRequest,
   type ProviderEvents,
   type QRLConnectOptions,
@@ -29,7 +30,6 @@ import {
   SESSION_NOT_RESTORABLE_MESSAGE,
   SessionNotRestorableError,
   ResponseLostError,
-  RESPONSE_LOST_CODE,
   SessionOwnedByAnotherTabError,
 } from './types.js';
 
@@ -271,7 +271,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   private inflightKey: string;
   private orphanedRequests = new Map<
     string | number,
-    { method: string; expectedChainId?: string | undefined; lostReported?: boolean }
+    { method: string; expectedChainId?: string | undefined }
   >();
   // Random per-instance prefix keeps request ids unique across page loads.
   // A bare counter restarts at 1 on reload, and the relay buffers messages
@@ -473,8 +473,8 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       }
     });
 
-    this.connectionManager.on('message_gap', ({ skipped, answeredId, joinEpoch }) => {
-      this.handleMessageGap(skipped, answeredId, joinEpoch);
+    this.connectionManager.on('message_gap', ({ skipped, answeredId }) => {
+      this.handleMessageGap(skipped, answeredId);
     });
 
     this.connectionManager.on('session_terminated', () => {
@@ -599,58 +599,47 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   }
 
   /**
-   * Wallet messages were lost before the one being dispatched. They went to a
-   * socket that closed before the latest channel join, so only a request sent
-   * before that join can have had its answer among them. Each such request,
-   * except the one this message answers, fails now with a typed error and the
-   * page decides whether to ask again. Requests sent after that join are
-   * unaffected. Nothing is resent. This runs synchronously, so no request can
-   * slip in between the selection and the rejections. Unlike cancelAllRequests
-   * it leaves requestGeneration and the queue of requests that were never sent
-   * alone.
+   * Wallet messages were lost before the one being dispatched. Any answer that
+   * was pending may have been among them.
    *
-   * The lost messages may not have held the answer. A restricted request that
-   * was rejected here keeps its in-flight record, so an answer that still
-   * arrives is delivered as a late_response and the user's approval is not
-   * discarded.
+   * A read request that is pending (the one the revealing message answers
+   * excepted) rejects at once with ResponseLostError: a read is safe to ask
+   * again. An approval-bound request is never rejected here. The wallet may
+   * still be showing its prompt, and asking again would put a second prompt in
+   * front of the user. It stays pending until its answer or its timeout, the
+   * queue of approval-bound requests stays blocked behind it, and the event lists
+   * it so the page can tell the user. The same holds for the in-flight records of
+   * an earlier page load. Nothing is resent.
+   *
+   * The selection happens before any listener runs, so a request that a listener
+   * sends is not rejected. Unlike cancelAllRequests this leaves requestGeneration
+   * and the queue of requests that were never sent alone.
    */
-  private handleMessageGap(
-    skipped: number,
-    answeredId: string | number | undefined,
-    joinEpoch: number
-  ): void {
-    const lost = [...this.pendingRequests].filter(
-      ([id, pending]) => id !== answeredId && (pending.joinEpoch ?? 0) < joinEpoch
-    );
-    for (const [id, pending] of lost) {
-      this.pendingRequests.delete(id);
-      pending.reject(new ResponseLostError(pending.method, skipped));
+  private handleMessageGap(skipped: number, answeredId: string | number | undefined): void {
+    const lostReads: PendingRequest[] = [];
+    const pendingApprovals: PendingApproval[] = [];
+    for (const [id, pending] of this.pendingRequests) {
+      if (id === answeredId) continue;
       if (classifyRpcMethod(pending.method) === 'restricted') {
-        this.persistInflight(id, pending.method, pending.expectedChainId);
-        this.orphanedRequests.set(id, {
-          method: pending.method,
-          expectedChainId: pending.expectedChainId,
-          lostReported: true,
-        });
+        pendingApprovals.push({ id, method: pending.method });
+      } else {
+        lostReads.push(pending);
       }
     }
-    // Requests of an earlier page load have no awaiting promise. Their answer
-    // would have arrived as a late_response, so the loss is reported the same
-    // way, once. The record stays in case the answer still arrives.
     for (const [id, orphan] of this.orphanedRequests) {
-      if (id === answeredId || orphan.lostReported) continue;
-      orphan.lostReported = true;
-      this.emit('late_response', {
-        id,
-        method: orphan.method,
-        error: {
-          code: -32000,
-          message: new ResponseLostError(orphan.method, skipped).message,
-          data: { reason: RESPONSE_LOST_CODE, skipped },
-        },
-      });
+      if (id !== answeredId) pendingApprovals.push({ id, method: orphan.method });
     }
-    this.emit('message_gap', { skipped });
+    try {
+      this.emit('message_gap', { skipped, pendingApprovals });
+    } catch (err) {
+      warn('Provider', `message_gap listener failed: ${String(err)}`);
+    }
+    for (const pending of lostReads) {
+      // A listener may have settled or cancelled it in the meantime.
+      if (this.pendingRequests.get(pending.id) !== pending) continue;
+      this.pendingRequests.delete(pending.id);
+      pending.reject(new ResponseLostError(pending.method, skipped));
+    }
   }
 
   private cancelAllRequests(error: Error): void {
@@ -901,7 +890,6 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
         resolve,
         reject,
         timestamp: Date.now(),
-        joinEpoch: this.connectionManager.getJoinEpoch(),
       };
 
       this.pendingRequests.set(id, pending);

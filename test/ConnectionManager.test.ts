@@ -443,7 +443,7 @@ describe('ConnectionManager desync teardown', () => {
         });
       order.length = 0;
       cm.on('message_gap', (gap) =>
-        order.push(`gap:${gap.skipped}:${String(gap.answeredId)}:${gap.joinEpoch}`)
+        order.push(`gap:${gap.skipped}:${String(gap.answeredId)}`)
       );
       cm.on('jsonrpc_response', (r) => order.push(`response:${String(r.id)}`));
 
@@ -459,97 +459,9 @@ describe('ConnectionManager desync teardown', () => {
         'persist',
         'response:req-1',
         'persist',
-        `gap:2:req-7:${cm.getJoinEpoch()}`,
+        'gap:2:req-7',
         'response:req-7',
       ]);
-    });
-
-    it('counts completed joins and stamps the gap with the current count', async () => {
-      const { cm, socket, kex } = await pairedManager();
-      const first = cm.getJoinEpoch();
-      expect(first).toBeGreaterThanOrEqual(1);
-      socket.emit('reconnected', {
-        bufferedMessages: [],
-        channelPublicKey: null,
-        participants: ['wallet'],
-        terminated: false,
-      });
-      await vi.waitFor(() => {
-        expect(cm.getJoinEpoch()).toBe(first + 1);
-      });
-      kex.decryptMessage.mockImplementation((_ciphertext, onSkipped) => {
-        onSkipped?.(1);
-        return Promise.resolve(
-          JSON.stringify({ type: 'wallet_info', accounts: [ADDRESS_A], chainId: '0x539' })
-        );
-      });
-      const gap = vi.fn();
-      cm.on('message_gap', gap);
-
-      socket.emit('message', walletCiphertext(cm));
-
-      await vi.waitFor(() => {
-        expect(gap).toHaveBeenCalledExactlyOnceWith({
-          skipped: 1,
-          answeredId: undefined,
-          joinEpoch: first + 1,
-        });
-      });
-    });
-
-    function rejoin(socket: MockSocketClient, participants: string[]): void {
-      socket.emit('reconnected', {
-        bufferedMessages: [],
-        channelPublicKey: null,
-        participants,
-        terminated: false,
-      });
-    }
-
-    it('probes the counters right after a rejoin and reveals a gap from the answer', async () => {
-      const { cm, socket, kex } = await pairedManager();
-      const gap = vi.fn();
-      const responded = vi.fn();
-      cm.on('message_gap', gap);
-      cm.on('jsonrpc_response', responded);
-
-      rejoin(socket, ['wallet']);
-
-      await vi.waitFor(() => {
-        expect(kex.encryptMessage).toHaveBeenCalled();
-      });
-      const probe: unknown = JSON.parse(at(kex.encryptMessage.mock.calls, 0)[0]);
-      assert(isRecord(probe));
-      expect(probe).toMatchObject({ type: 'jsonrpc', method: 'qrl_accounts', params: [] });
-      expect(String(probe.id)).toMatch(/^qrlconnect-probe-/);
-
-      // The wallet answers; two of its earlier messages were lost.
-      kex.decryptMessage.mockImplementationOnce((_ciphertext, onSkipped) => {
-        onSkipped?.(2);
-        return Promise.resolve(
-          JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id: probe.id, result: [] })
-        );
-      });
-      socket.emit('message', walletCiphertext(cm));
-
-      await vi.waitFor(() => {
-        expect(gap).toHaveBeenCalledExactlyOnceWith({
-          skipped: 2,
-          answeredId: probe.id,
-          joinEpoch: cm.getJoinEpoch(),
-        });
-      });
-      // The probe answer is consumed here.
-      expect(responded).not.toHaveBeenCalled();
-    });
-
-    it('does not probe when the wallet is not in the channel after the rejoin', async () => {
-      const { cm, socket, kex } = await pairedManager();
-      rejoin(socket, []);
-      await vi.waitFor(() => {
-        expect(cm.getStatus()).toBe(ConnectionStatus.WAITING);
-      });
-      expect(kex.encryptMessage).not.toHaveBeenCalled();
     });
 
     it('still dispatches a message when a gap listener throws, and announces an unparsable one', async () => {
@@ -728,6 +640,53 @@ describe('ConnectionManager desync teardown', () => {
       expect(socket.closeChannel).toHaveBeenCalledOnce();
       expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
       expect(cm.isPaired()).toBe(false);
+    });
+
+    it('still fails a disconnect() whose own close is not confirmed, as before', async () => {
+      const { cm, socket } = await pairedManager();
+      faithfulClose(socket, () => Promise.resolve(false));
+
+      await expect(cm.disconnect()).rejects.toThrow('Unable to retire the relay channel');
+      expect(cm.isPaired()).toBe(true);
+    });
+
+    it('runs the desync teardown that a failed retirement put off', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockRejectedValue(new Error('AEAD tag failed'));
+      faithfulClose(socket, () => Promise.resolve(false));
+      let acknowledge: () => void = () => undefined;
+      socket.sendMessage.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            acknowledge = () => {
+              resolve({ success: true, buffered: false });
+            };
+          })
+      );
+      const terminated = vi.fn();
+      cm.on('session_terminated', terminated);
+
+      const disconnecting = cm.disconnect();
+      const outcome = disconnecting.then(
+        () => null,
+        (err: unknown) => err
+      );
+      await vi.waitFor(() => {
+        expect(socket.sendMessage).toHaveBeenCalled();
+      });
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledTimes(2);
+      });
+      acknowledge();
+
+      // The retirement cannot confirm its close and throws. The session known to
+      // be desynced must not stay alive and connected.
+      expect(await outcome).toMatchObject({ message: 'Unable to retire the relay channel' });
+      expect(terminated).toHaveBeenCalledOnce();
+      expect(cm.isPaired()).toBe(false);
+      expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
     });
 
     it('ends cleanly when two failed opens arrive while the disconnect close is in flight', async () => {
@@ -1205,10 +1164,9 @@ describe('ConnectionManager desync teardown', () => {
       'ciphertext-1',
       'ciphertext-2',
     ]);
-    // The counter probe sent right after CONNECTED checkpoints its own send
-    // counter; the two receive checkpoints come before CONNECTED.
+    expect(order.filter((entry) => entry === 'persist')).toHaveLength(2);
     const connectedIndex = order.indexOf(`status:${ConnectionStatus.CONNECTED}`);
-    expect(order.slice(0, connectedIndex).filter((entry) => entry === 'persist')).toHaveLength(2);
+    expect(connectedIndex).toBeGreaterThan(order.lastIndexOf('persist'));
     await Promise.resolve();
     expect(kex.decryptMessage).toHaveBeenCalledTimes(2);
   });

@@ -11,28 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `message_gap` provider event with `{ skipped }`, emitted when the SDK finds
-  that wallet messages never reached this page.
+- `message_gap` provider event with `{ skipped, pendingApprovals }`, emitted when
+  the SDK finds that wallet messages never reached this page. `pendingApprovals`
+  lists the approval-bound requests (`{ id, method }`) that are still pending,
+  including those of an earlier page load. Do not send such a request again:
+  wait for its answer or its `late_response`, and for a transaction check the
+  chain before any new attempt. Accounts and chain may be stale after a gap, since
+  a lost `wallet_info` is not replayed.
 - `ResponseLostError` (exported, with the constant `RESPONSE_LOST_CODE`). Its
   stable `code` is `'response_lost'`, and it carries `method` and `skipped`. It
-  rejects every request that was sent before the latest channel join when a gap
-  is found, except the request that the revealing message answers. A request
-  sent after that join is unaffected, because the lost messages went to a socket
-  that closed before it. The wallet may have answered and acted, so check the
-  chain before you ask again. Nothing is resent. If the answer to a rejected
-  approval-bound request still arrives, it is delivered as a `late_response`. A
-  request of an earlier page load that was still in flight is reported once as a
-  `late_response` with an `error` whose `data` is
-  `{ reason: 'response_lost', skipped }`.
-- `ConnectionManager.getJoinEpoch()`, the number of completed channel joins.
-- A counter probe after every rejoin. When the dApp rejoins the channel (a socket
-  reconnect after a dropped network, or the restore after a reload) and the wallet
-  is in the channel, the SDK sends one encrypted JSON-RPC `qrl_accounts` read, which
-  the wallet answers locally with no approval. The answer is the next wallet
-  message, so a gap shows at once through the look-ahead and a request waiting on a
-  lost answer ends with `ResponseLostError` within one round trip of the rejoin,
-  not after the 5 minute request timeout. The answer is consumed by the SDK. No new
-  wire message type.
+  rejects a read request that is pending when a gap is found, except the request
+  that the revealing message answers. A read is safe to ask again, and the late
+  answer to a rejected read is dropped. An approval-bound request is never
+  rejected for a gap: it stays pending until its answer or its timeout and the
+  queue of approval-bound requests stays blocked behind it, so no second prompt
+  reaches the user. Nothing is resent.
+- `PendingApproval` type.
 
 ### Changed
 
@@ -43,10 +37,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the second failure, and the SDK tore the session down. The dApp side now also
   tries the next 4 numbers when the expected one fails, and continues after the
   first that opens.
-- `disconnect()` that runs while the SDK tears a session down itself (a desync,
-  a failed counter checkpoint) resolves in the plain disconnected state. It no longer fails with "Unable to retire the relay
-  channel" for a channel the SDK had already ended, also when the relay did not
-  confirm the tombstone before the socket dropped.
+- `disconnect()` that runs while the SDK ends a desynced session itself resolves
+  in the plain disconnected state. It no longer fails with "Unable to retire the
+  relay channel" for a channel the SDK had already ended, also when the relay did
+  not confirm that tombstone. A desync that is found while `disconnect()` or
+  `newConnection()` is retiring the channel is left to that retirement. When the
+  retirement ends without retiring, the SDK runs the desync teardown so the
+  session does not stay connected. A `disconnect()` whose own close is not
+  confirmed still fails as before.
 - `KeyExchange.decryptMessage` takes an optional second argument, a callback that
   receives the number of skipped messages. Without it nothing changes for the
   caller.

@@ -883,8 +883,18 @@ const SEND_TX = {
   params: [{ from: WALLET_ADDRESS, to: OTHER_ADDRESS, value: '0x1' }],
 };
 
+/** Detach the page's message readers: a half-open socket the relay still writes to. */
+function detachReaders(dapp) {
+  const socket = dapp.connectionManager.socketClient.socket;
+  const readers = socket.listeners('message');
+  socket.removeAllListeners('message');
+  return () => {
+    for (const reader of readers) socket.on('message', reader);
+  };
+}
+
 scenario(
-  'a wallet answer lost to a closing page: the reloaded page repeats the request, no teardown, the session keeps working',
+  'a wallet answer lost to a closing page: the reloaded page repeats the request, no teardown, the earlier approval stays listed',
   async () => {
     const { dapp, wallet, storageKey } = await pairedSession();
     dropIncoming(dapp);
@@ -902,76 +912,67 @@ scenario(
       'restored dApp to be CONNECTED'
     );
 
-    // The page repeats its request; the wallet's answer carries the next number.
+    // The page repeats its request; the wallet's answer carries the next number
+    // and opens through the look-ahead.
     const hash = await restored.request(SEND_TX);
 
     assert.equal(hash, TX_HASH);
-    assert.deepEqual(gaps, [{ skipped: 1 }]);
-    assert.equal(late.length, 1, 'the lost answer of the earlier page is reported once');
-    assert.equal(late[0].method, 'qrl_sendTransaction');
-    assert.equal(late[0].error.data.reason, 'response_lost');
+    assert.equal(gaps.length, 1, 'one gap, one event');
+    assert.equal(gaps[0].skipped, 1);
+    assert.equal(gaps[0].pendingApprovals.length, 1, 'the earlier approval is listed');
+    assert.equal(gaps[0].pendingApprovals[0].method, 'qrl_sendTransaction');
+    assert.equal(late.length, 0, 'the earlier approval is not reported as lost');
     assert.equal(restored.getStatus(), ConnectionStatus.CONNECTED);
     assert.equal(restored.isPaired(), true);
     assert.equal(restored.hasStoredSession(), true);
     assert.equal(restored.events.disconnect.length, 0, 'no teardown');
     assert.equal(wallet.terminated, false);
     assert.equal(await restored.request(SEND_TX), TX_HASH, 'the session keeps working');
-    assert.deepEqual(gaps, [{ skipped: 1 }], 'one gap, one event');
     wallet.close();
   }
 );
 
 scenario(
-  'a wallet message lost to a dropped network: the request sent before the drop ends with the typed error, its answer still arrives as late_response, the session keeps working',
+  'a dropped network loses one wallet message: a pending approval survives the gap, is listed, and its answer resolves it',
   async () => {
     const { dapp, wallet } = await pairedSession();
     const gaps = [];
-    const late = [];
     dapp.on('message_gap', (gap) => gaps.push(gap));
-    dapp.on('late_response', (event) => late.push(event));
 
-    // The wallet holds this approval; the page waits for it.
     wallet.hold = true;
-    const outcome = dapp.request(SEND_TX).then(
-      () => null,
-      (err) => err
-    );
+    let settled = false;
+    const approval = dapp.request(SEND_TX).finally(() => {
+      settled = true;
+    });
     await waitFor(() => wallet.held.length === 1, 'the wallet to hold the request');
 
-    // The relay hands the next wallet message to a socket that is closing.
-    const socketClient = dapp.connectionManager.socketClient;
-    const readers = socketClient.socket.listeners('message');
-    socketClient.socket.removeAllListeners('message');
+    // A half-open socket: the relay writes the next wallet message into it.
+    const reattach = detachReaders(dapp);
     await wallet.send(WALLET_INFO);
     await sleep(150);
-    for (const reader of readers) socketClient.socket.on('message', reader);
+    reattach();
     const statuses = [];
     dapp.on('statusChanged', (status) => statuses.push(status));
-    // The transport drops; the socket reconnects and rejoins the channel.
-    socketClient.socket.io.engine.close();
+    dapp.connectionManager.socketClient.socket.io.engine.close();
     await waitFor(
       () => statuses.length > 0 && dapp.getStatus() === ConnectionStatus.CONNECTED,
-      'the dApp to be CONNECTED again after the rejoin',
+      'the dApp to rejoin',
       15000
     );
+    await sleep(500);
+    assert.equal(gaps.length, 0, 'nothing is noticed until the wallet sends something');
 
-    // The next wallet message carries the next number and reveals the gap.
+    // The next wallet message reveals the gap.
     await wallet.send(WALLET_INFO);
-    const err = await outcome;
-    assert.ok(err, 'the request sent before the drop must reject');
-    assert.equal(err.code, 'response_lost');
-    assert.equal(err.method, 'qrl_sendTransaction');
-    assert.equal(err.skipped, 1);
-    assert.deepEqual(gaps, [{ skipped: 1 }]);
-    assert.equal(dapp.isPaired(), true);
+    await waitFor(() => gaps.length === 1, 'the gap');
+    assert.equal(gaps[0].skipped, 1);
+    assert.equal(gaps[0].pendingApprovals.length, 1);
+    assert.equal(gaps[0].pendingApprovals[0].method, 'qrl_sendTransaction');
+    assert.equal(settled, false, 'the approval is still pending');
     assert.equal(dapp.events.disconnect.length, 0, 'no teardown');
-    assert.equal(wallet.terminated, false);
 
-    // The wallet still held the approval and answers after all: the page gets it.
     await wallet.releaseHeld();
-    await waitFor(() => late.length === 1, 'the late answer');
-    assert.equal(late[0].result, TX_HASH);
-    assert.equal(late[0].method, 'qrl_sendTransaction');
+    assert.equal(await approval, TX_HASH, 'the answer still resolves the approval');
     assert.equal(await dapp.request(SEND_TX), TX_HASH, 'the session keeps working');
     assert.deepEqual(dapp.events.errors, []);
     wallet.close();
@@ -979,44 +980,69 @@ scenario(
 );
 
 scenario(
-  'a dropped network loses two wallet messages and the wallet sends nothing more: the rejoin probe ends the request with the typed error',
+  'a dropped network loses two wallet messages and the wallet then stays silent: nothing is noticed, then one message shows the gap and a read can be repeated',
   async () => {
     const { dapp, wallet } = await pairedSession();
     const gaps = [];
     dapp.on('message_gap', (gap) => gaps.push(gap));
 
-    // Half-open socket: the relay still believes in it and writes to it, the
-    // page never reads, and the relay is never told.
-    const socketClient = dapp.connectionManager.socketClient;
-    const readers = socketClient.socket.listeners('message');
-    socketClient.socket.removeAllListeners('message');
-    const outcome = dapp.request(SEND_TX).then(
+    // Half-open socket: the relay still believes in it and writes to it.
+    const reattach = detachReaders(dapp);
+    let settled = false;
+    dapp
+      .request(SEND_TX)
+      .catch(() => undefined)
+      .finally(() => {
+        settled = true;
+      });
+    await waitFor(() => wallet.methods.includes('qrl_sendTransaction'), 'the wallet to see the request');
+    // Lost message 1 is the answer to the approval, lost message 2 is a push.
+    await wallet.send(WALLET_INFO);
+    await sleep(150);
+    reattach();
+    dapp.connectionManager.socketClient.socket.io.engine.close();
+    await sleep(3000);
+    assert.equal(gaps.length, 0, 'with a silent wallet nothing is noticed');
+    assert.equal(settled, false, 'the approval stays pending until the wallet sends something');
+
+    await wallet.send(WALLET_INFO);
+    await waitFor(() => gaps.length === 1, 'the gap');
+    assert.equal(gaps[0].skipped, 2);
+    assert.equal(gaps[0].pendingApprovals.length, 1);
+    assert.equal(settled, false, 'the approval is not rejected by the gap');
+    assert.equal(dapp.events.disconnect.length, 0, 'no teardown');
+    assert.equal(wallet.terminated, false);
+    assert.equal(await dapp.request({ method: 'qrl_blockNumber' }), TX_HASH, 'a new read works');
+    wallet.close();
+  }
+);
+
+scenario(
+  'a lost wallet message on the same socket: a pending read ends with the typed error when the next message shows the gap',
+  async () => {
+    const { dapp, wallet } = await pairedSession();
+    wallet.hold = true;
+    const outcome = dapp.request({ method: 'qrl_blockNumber' }).then(
       () => null,
       (err) => err
     );
-    await waitFor(() => wallet.methods.includes('qrl_sendTransaction'), 'the wallet to see the request');
-    // Lost message 1 is the answer to the request, lost message 2 is a push.
+    await waitFor(() => wallet.held.length === 1, 'the wallet to hold the read');
+
+    const reattach = detachReaders(dapp);
     await wallet.send(WALLET_INFO);
     await sleep(150);
-    for (const reader of readers) socketClient.socket.on('message', reader);
+    reattach();
+    await wallet.send(WALLET_INFO);
 
-    // The network comes back: the socket reconnects and rejoins. The wallet
-    // sends nothing more; only the library's own probe can reveal the gap.
-    const startedAt = Date.now();
-    socketClient.socket.io.engine.close();
-    const err = await Promise.race([
-      outcome,
-      sleep(15000).then(() => new Error('no typed error within 15 s')),
-    ]);
-    const elapsedMs = Date.now() - startedAt;
-    assert.equal(err.code, 'response_lost', err.message);
-    assert.equal(err.skipped, 2);
-    assert.deepEqual(gaps, [{ skipped: 2 }]);
-    console.log(`     time from the transport drop to the typed error: ${elapsedMs} ms`);
+    const err = await outcome;
+    assert.ok(err, 'the pending read must reject');
+    assert.equal(err.code, 'response_lost');
+    assert.equal(err.skipped, 1);
     assert.equal(dapp.isPaired(), true);
     assert.equal(dapp.events.disconnect.length, 0, 'no teardown');
-    assert.equal(wallet.terminated, false);
-    assert.equal(await dapp.request(SEND_TX), TX_HASH, 'the next request is answered');
+    await wallet.releaseHeld();
+    await sleep(150);
+    assert.equal(await dapp.request({ method: 'qrl_blockNumber' }), TX_HASH);
     wallet.close();
   }
 );

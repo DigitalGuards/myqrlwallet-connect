@@ -366,16 +366,8 @@ interface ConnectionManagerEvents {
    * The wallet sent `skipped` messages that never reached this page (the relay
    * handed them to a socket that was closing). The message that revealed the gap
    * is about to be dispatched; `answeredId` is the request it answers, if any.
-   * `joinEpoch` is the count of completed channel joins at this moment: a request
-   * sent in an earlier epoch may have had its answer among the lost messages, a
-   * request sent in this epoch cannot (the lost messages went to a socket that
-   * closed before this join).
    */
-  message_gap: (gap: {
-    skipped: number;
-    answeredId: string | number | undefined;
-    joinEpoch: number;
-  }) => void;
+  message_gap: (gap: { skipped: number; answeredId: string | number | undefined }) => void;
   /**
    * The stored pairing cannot be rejoined: the relay refused its channel on
    * the dApp key binding. The session was dropped locally and the manager is
@@ -434,10 +426,10 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   // tombstone. Only disconnect() reads it: a channel the SDK already ended has
   // nothing left for the page's disconnect() to retire.
   private unconfirmedTeardownsObserved = 0;
-  // Completed channel joins (first pairing, restore, rejoin after a drop).
-  private joinEpoch = 0;
-  // Ids of the counter probes sent after a rejoin; their answers are consumed.
-  private probeIds = new Set<string>();
+  // A desync was found while a disconnect() or reset was retiring the channel.
+  // The retirement ends the session when it succeeds. When it ends without
+  // retiring, this teardown still has to run.
+  private deferredDesync: SessionWorkContext | null = null;
   private sessionCreatedAt = Date.now();
   private sessionGeneration = 0;
   private consecutiveDecryptFailures = 0;
@@ -598,7 +590,6 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       this.handleSessionTerminated(true);
       return;
     }
-    this.joinEpoch++;
     this.walletPresent = result.participants.includes('wallet');
     for (const message of result.bufferedMessages) {
       this.enqueueRelayMessage(message, context, false);
@@ -610,7 +601,6 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       this.clearReconnectProbe();
       this.failedReconnects = 0;
       this.setStatus(ConnectionStatus.CONNECTED);
-      this.probeCounters(context);
     } else {
       this.setStatus(ConnectionStatus.WAITING);
       if (context.keyExchange.areKeysExchanged()) this.armReconnectProbe();
@@ -732,7 +722,6 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       try {
         await context.socketClient.joinChannel(context.channelId);
         this.assertSessionWorkCurrent(context);
-        this.joinEpoch++;
       } catch (err) {
         if (!this.isSessionWorkCurrent(context)) throw err;
         if (retryOnConflict && this.isDappParticipantConflictError(err)) {
@@ -930,7 +919,6 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         return false;
       }
 
-      this.joinEpoch++;
       // The relay roster tells us up front whether the wallet is present, so
       // this does not wait for a participants_changed event.
       if (participants.includes('wallet')) {
@@ -946,7 +934,6 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       if (this.keyExchange?.areKeysExchanged() && this.walletPresent) {
         this.clearReconnectProbe();
         this.setStatus(ConnectionStatus.CONNECTED);
-        this.probeCounters(context);
       } else {
         // Live channel but no wallet yet. Bound the wait so a gone wallet
         // doesn't strand the dApp in WAITING forever.
@@ -1076,15 +1063,6 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     return this.keyExchange?.areKeysExchanged() ?? false;
   }
 
-  /**
-   * Number of completed channel joins. A request stamped with an earlier value
-   * than the one in a `message_gap` was sent before the join that followed the
-   * loss.
-   */
-  getJoinEpoch(): number {
-    return this.joinEpoch;
-  }
-
   /** True while the relay roster last showed the wallet in the channel. */
   isWalletPresent(): boolean {
     return this.walletPresent;
@@ -1096,13 +1074,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
    * DISCONNECTED so the consumer drops to a fresh-pairing UI.
    */
   private handleSessionTerminated(relayRetired: boolean): void {
-    // The session is gone locally whether or not the relay confirmed the
-    // tombstone, and the stored record and the key exchange are cleared below.
-    // A disconnect() that was waiting on this channel has nothing left to
-    // retire, so it must resolve. When the tombstone was not confirmed it may
-    // not exist on the relay.
     if (relayRetired) this.sessionEndsObserved++;
-    else this.unconfirmedTeardownsObserved++;
     this.invalidateSessionWork();
     this.clearReconnectProbe();
     this.clearUnresponsiveTimer();
@@ -1379,6 +1351,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       // has nothing left to retire.
       if (this.sessionEndsObserved === endsBefore) {
         this.retirementsRunning--;
+        await this.runDeferredDesync();
         // A transient failure (network, timeout, a live participant): keep the
         // stored session and the tab's ownership so a later attempt can retire it.
         throw new Error('Unable to retire the previous relay channel', { cause: err });
@@ -1402,6 +1375,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     // the SDK dropped during the retirement leaves nothing to retire either.
     if (!relayRetired && this.sessionEndsObserved !== endsBefore) relayRetired = true;
     if (retirement.hadRelayChannel && !relayRetired) {
+      await this.runDeferredDesync();
       throw new Error('Unable to retire the previous relay channel');
     }
 
@@ -1471,6 +1445,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       relayRetired = true;
     }
     if (hadRelayChannel && !relayRetired) {
+      await this.runDeferredDesync();
       throw new Error('Unable to retire the relay channel');
     }
 
@@ -1638,7 +1613,6 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       this.emit('message_gap', {
         skipped,
         answeredId: answeredRequestId(parsed),
-        joinEpoch: this.joinEpoch,
       });
     } catch (err) {
       logError('ConnectionManager', 'message_gap listener failed:', err);
@@ -1663,6 +1637,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       // to close and leave it with an unconfirmed tombstone. The wallet's
       // goodbye to our TERMINATE can itself be the second failed open.
       log('ConnectionManager', 'Desync found during a retirement; the retirement ends the session');
+      this.deferredDesync = context;
       return;
     }
     warn('ConnectionManager', 'AEAD stream desynced beyond recovery; terminating session');
@@ -1673,7 +1648,18 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       logError('ConnectionManager', 'Failed to tombstone desynced channel:', err);
     }
     if (!this.isSessionWorkCurrent(context)) return;
+    // A disconnect() that is waiting on this channel has nothing left to retire,
+    // also when this tombstone was not confirmed. Only the SDK's own desync
+    // teardown counts: a failed close of the page's own disconnect() does not.
+    if (!relayRetired) this.unconfirmedTeardownsObserved++;
     this.handleSessionTerminated(relayRetired);
+  }
+
+  /** Run the desync teardown that a retirement put off, when it is still due. */
+  private async runDeferredDesync(): Promise<void> {
+    const context = this.deferredDesync;
+    this.deferredDesync = null;
+    if (context && this.isSessionWorkCurrent(context)) await this.teardownDesyncedSession(context);
   }
 
   private async teardownPersistenceFailedSession(
@@ -1806,7 +1792,6 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
           warn('ConnectionManager', 'Dropping malformed JSON-RPC response');
           break;
         }
-        if (typeof response.id === 'string' && this.probeIds.delete(response.id)) break;
         this.emit('jsonrpc_response', response);
         break;
       }
@@ -1926,39 +1911,6 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     }
   }
 
-  /**
-   * After a rejoin, find out at once whether wallet messages were lost while this
-   * socket was gone or half open. The relay writes a message to a socket it still
-   * believes in and keeps none of them, and a lost message shows only when the
-   * next one is opened. The wallet answers the local read `qrl_accounts` with no
-   * approval and no node call, so the answer is the next message: it opens
-   * through the look-ahead and reveals the gap. No new wire message type. The
-   * answer is consumed here and never reaches the provider.
-   */
-  private probeCounters(context: SessionWorkContext): void {
-    if (
-      !this.isSessionWorkCurrent(context) ||
-      !context.keyExchange.areKeysExchanged() ||
-      !this.walletPresent ||
-      this.retirementsRunning > 0
-    ) {
-      return;
-    }
-    if (this.probeIds.size >= 16) this.probeIds.clear();
-    const id = `qrlconnect-probe-${randomUuid()}`;
-    this.probeIds.add(id);
-    this.sendEncrypted({
-      type: MessageType.JSONRPC,
-      jsonrpc: '2.0',
-      id,
-      method: 'qrl_accounts',
-      params: [],
-    }).catch((err: unknown) => {
-      this.probeIds.delete(id);
-      logError('ConnectionManager', 'Counter probe failed:', err);
-    });
-  }
-
   private startUnresponsiveTimer(): void {
     this.clearUnresponsiveTimer();
     this.unresponsiveTimer = setTimeout(() => {
@@ -2008,7 +1960,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
 
   private invalidateSessionWork(): void {
     this.sessionGeneration++;
-    this.probeIds.clear();
+    this.deferredDesync = null;
     // Advance the generation before wiping the retired handshake so stale
     // async continuations fail their context check. reset() zeroizes any
     // live ML-KEM secret-key buffer held by a pre-SYNACK KeyExchange.

@@ -19,9 +19,6 @@ class FakeManager extends EventEmitter {
   getDisconnectReason() {
     return null;
   }
-  getJoinEpoch() {
-    return 1;
-  }
   getAccounts() {
     return this.accounts;
   }
