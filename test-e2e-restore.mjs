@@ -13,6 +13,9 @@
  * relay build that does not.
  *
  * Run: npm run build && QRL_CONNECT_TEST_RELAY_MODULE=<file URL of relayServer.js> node test-e2e-restore.mjs
+ * Optional: HARNESS_REDELIVERY=on|off (relay redelivery switch for the file, default off;
+ * loss scenarios always run with it off, redelivery scenarios with it on),
+ * HARNESS_ONLY=<regex of scenario names>, HARNESS_DEBUG=1 (stack traces).
  */
 
 import { createServer } from 'http';
@@ -1155,9 +1158,15 @@ scenario(
     const gaps = [];
     const late = [];
     restored.on('message_gap', (gap) => gaps.push(gap));
-    restored.on('late_response', (event) => late.push(event));
+    const statusAtLate = [];
+    restored.on('late_response', (event) => {
+      late.push(event);
+      statusAtLate.push(restored.getStatus());
+    });
 
     await waitFor(() => late.length === 1, 'the redelivered answer as late_response');
+    // The list is drained before the page reports CONNECTED.
+    assert.notEqual(statusAtLate[0], ConnectionStatus.CONNECTED);
 
     assert.equal(late[0].method, 'qrl_sendTransaction');
     assert.equal(late[0].result, TX_HASH);

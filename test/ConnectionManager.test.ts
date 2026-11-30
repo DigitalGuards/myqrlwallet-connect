@@ -633,6 +633,9 @@ describe('ConnectionManager desync teardown', () => {
 
       expect(order).toEqual(['persist', 'confirm', 'dispatch']);
       expect(socket.confirmDelivery).toHaveBeenCalledExactlyOnceWith(cm.getChannelId(), EPOCH, 1);
+      // The confirmation is a relay event: no send number, no encrypted message.
+      expect(kex.encryptMessage).not.toHaveBeenCalled();
+      expect(socket.sendMessage).not.toHaveBeenCalled();
       const stored: unknown = JSON.parse(at(writes, writes.length - 1));
       assert(isRecord(stored));
       expect(stored.delivery).toEqual({ epoch: EPOCH, last: 1 });
@@ -647,8 +650,10 @@ describe('ConnectionManager desync teardown', () => {
         Promise.resolve({ ...PERSISTED_KEX, recvSeq: recv })
       );
       kex.decryptMessage.mockImplementation(async () => {
-        await new Promise((resolve) => setTimeout(resolve, 30));
+        // The counter moves when the open starts, as in the real KeyExchange the
+        // moment its AEAD open returns, well before the open task ends.
         recv++;
+        await new Promise((resolve) => setTimeout(resolve, 30));
         return response('req-1');
       });
       ack(socket, cm, 0);
@@ -2981,6 +2986,9 @@ describe('ConnectionManager rejoin retry after a participant conflict', () => {
 
     expect(joinCalls(socket)).toBe(base + 1);
     expect(cm.getStatus()).toBe(ConnectionStatus.CONNECTED);
+    // The retry sends nothing encrypted and consumes no send number.
+    expect(latestMockKex.encryptMessage).not.toHaveBeenCalled();
+    expect(socket.sendMessage).not.toHaveBeenCalled();
     // The schedule starts over after a success: nothing is waiting.
     await vi.advanceTimersByTimeAsync(120000);
     expect(joinCalls(socket)).toBe(base + 1);
@@ -3098,5 +3106,32 @@ describe('ConnectionManager rejoin retry after a participant conflict', () => {
 
     expect(joinCalls(socket)).toBe(afterReset);
     expect(joinCalls(fresh)).toBe(0);
+  });
+
+  it('schedules no retry for a join refused during a retirement, and none fires after it failed', async () => {
+    const { cm, socket } = await pairedManager();
+    const base = joinCalls(socket);
+    vi.useFakeTimers();
+    // The retirement's own join is refused with the conflict and the socket
+    // reports it the way the real client does for an automatic join.
+    socket.channelId = null;
+    socket.joinChannel.mockImplementation(() => {
+      const err = new Error(CONFLICT);
+      socket.emit('error', err);
+      return Promise.reject(err);
+    });
+
+    const disconnecting = cm.disconnect();
+    const outcome = disconnecting.then(
+      () => null,
+      (err: unknown) => err
+    );
+    await vi.advanceTimersByTimeAsync(10);
+    expect(await outcome).toMatchObject({ message: 'Unable to retire the relay channel' });
+    const afterFailure = joinCalls(socket);
+    expect(afterFailure).toBeGreaterThan(base);
+
+    await vi.advanceTimersByTimeAsync(300000);
+    expect(joinCalls(socket)).toBe(afterFailure);
   });
 });

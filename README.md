@@ -214,7 +214,8 @@ challenge with `qrl_signMessage` and verify it with `verifyMessageForSigner`.
 
 With a relay that has redelivery on, a wallet message that was lost on its way to
 your page arrives after the rejoin. There is nothing to call. A page that reloads
-at the moment the wallet answers gets the answer as a `late_response`. A page
+at the moment the wallet answers a request that needed approval gets the answer as a
+`late_response`. A page
 whose network dropped (the production relay needs up to about 24 s to notice)
 rejoins by itself, and a pending approval then resolves without a second prompt.
 The library confirms each message only after it has stored its receive counter, so

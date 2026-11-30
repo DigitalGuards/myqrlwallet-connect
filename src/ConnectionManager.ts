@@ -1034,6 +1034,9 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
    */
   private scheduleRejoinRetry(): boolean {
     if (this.rejoinRetryTimer) return true;
+    // A disconnect() or reset that is retiring the channel owns the outcome. A
+    // refused join of its own must not leave a retry that fires after it failed.
+    if (this.retirementsRunning > 0) return true;
     const delay = REJOIN_RETRY_DELAYS_MS[this.rejoinRetryAttempt];
     if (delay === undefined) {
       this.rejoinRetryAttempt = 0;
@@ -1048,6 +1051,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       if (
         this.lifecycleEpoch !== epoch ||
         this.socketClient !== socketClient ||
+        this.retirementsRunning > 0 ||
         !this.keyExchange?.areKeysExchanged()
       ) {
         return;
