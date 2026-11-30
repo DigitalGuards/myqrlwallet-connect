@@ -978,6 +978,49 @@ scenario(
   }
 );
 
+scenario(
+  'a dropped network loses two wallet messages and the wallet sends nothing more: the rejoin probe ends the request with the typed error',
+  async () => {
+    const { dapp, wallet } = await pairedSession();
+    const gaps = [];
+    dapp.on('message_gap', (gap) => gaps.push(gap));
+
+    // Half-open socket: the relay still believes in it and writes to it, the
+    // page never reads, and the relay is never told.
+    const socketClient = dapp.connectionManager.socketClient;
+    const readers = socketClient.socket.listeners('message');
+    socketClient.socket.removeAllListeners('message');
+    const outcome = dapp.request(SEND_TX).then(
+      () => null,
+      (err) => err
+    );
+    await waitFor(() => wallet.methods.includes('qrl_sendTransaction'), 'the wallet to see the request');
+    // Lost message 1 is the answer to the request, lost message 2 is a push.
+    await wallet.send(WALLET_INFO);
+    await sleep(150);
+    for (const reader of readers) socketClient.socket.on('message', reader);
+
+    // The network comes back: the socket reconnects and rejoins. The wallet
+    // sends nothing more; only the library's own probe can reveal the gap.
+    const startedAt = Date.now();
+    socketClient.socket.io.engine.close();
+    const err = await Promise.race([
+      outcome,
+      sleep(15000).then(() => new Error('no typed error within 15 s')),
+    ]);
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(err.code, 'response_lost', err.message);
+    assert.equal(err.skipped, 2);
+    assert.deepEqual(gaps, [{ skipped: 2 }]);
+    console.log(`     time from the transport drop to the typed error: ${elapsedMs} ms`);
+    assert.equal(dapp.isPaired(), true);
+    assert.equal(dapp.events.disconnect.length, 0, 'no teardown');
+    assert.equal(wallet.terminated, false);
+    assert.equal(await dapp.request(SEND_TX), TX_HASH, 'the next request is answered');
+    wallet.close();
+  }
+);
+
 // ── Run ─────────────────────────────────────────────────────────
 
 const TIMEOUT = setTimeout(() => {

@@ -436,6 +436,8 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   private unconfirmedTeardownsObserved = 0;
   // Completed channel joins (first pairing, restore, rejoin after a drop).
   private joinEpoch = 0;
+  // Ids of the counter probes sent after a rejoin; their answers are consumed.
+  private probeIds = new Set<string>();
   private sessionCreatedAt = Date.now();
   private sessionGeneration = 0;
   private consecutiveDecryptFailures = 0;
@@ -608,6 +610,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       this.clearReconnectProbe();
       this.failedReconnects = 0;
       this.setStatus(ConnectionStatus.CONNECTED);
+      this.probeCounters(context);
     } else {
       this.setStatus(ConnectionStatus.WAITING);
       if (context.keyExchange.areKeysExchanged()) this.armReconnectProbe();
@@ -943,6 +946,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       if (this.keyExchange?.areKeysExchanged() && this.walletPresent) {
         this.clearReconnectProbe();
         this.setStatus(ConnectionStatus.CONNECTED);
+        this.probeCounters(context);
       } else {
         // Live channel but no wallet yet. Bound the wait so a gone wallet
         // doesn't strand the dApp in WAITING forever.
@@ -1802,6 +1806,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
           warn('ConnectionManager', 'Dropping malformed JSON-RPC response');
           break;
         }
+        if (typeof response.id === 'string' && this.probeIds.delete(response.id)) break;
         this.emit('jsonrpc_response', response);
         break;
       }
@@ -1921,6 +1926,39 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     }
   }
 
+  /**
+   * After a rejoin, find out at once whether wallet messages were lost while this
+   * socket was gone or half open. The relay writes a message to a socket it still
+   * believes in and keeps none of them, and a lost message shows only when the
+   * next one is opened. The wallet answers the local read `qrl_accounts` with no
+   * approval and no node call, so the answer is the next message: it opens
+   * through the look-ahead and reveals the gap. No new wire message type. The
+   * answer is consumed here and never reaches the provider.
+   */
+  private probeCounters(context: SessionWorkContext): void {
+    if (
+      !this.isSessionWorkCurrent(context) ||
+      !context.keyExchange.areKeysExchanged() ||
+      !this.walletPresent ||
+      this.retirementsRunning > 0
+    ) {
+      return;
+    }
+    if (this.probeIds.size >= 16) this.probeIds.clear();
+    const id = `qrlconnect-probe-${randomUuid()}`;
+    this.probeIds.add(id);
+    this.sendEncrypted({
+      type: MessageType.JSONRPC,
+      jsonrpc: '2.0',
+      id,
+      method: 'qrl_accounts',
+      params: [],
+    }).catch((err: unknown) => {
+      this.probeIds.delete(id);
+      logError('ConnectionManager', 'Counter probe failed:', err);
+    });
+  }
+
   private startUnresponsiveTimer(): void {
     this.clearUnresponsiveTimer();
     this.unresponsiveTimer = setTimeout(() => {
@@ -1970,6 +2008,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
 
   private invalidateSessionWork(): void {
     this.sessionGeneration++;
+    this.probeIds.clear();
     // Advance the generation before wiping the retired handshake so stale
     // async continuations fail their context check. reset() zeroizes any
     // live ML-KEM secret-key buffer held by a pre-SYNACK KeyExchange.

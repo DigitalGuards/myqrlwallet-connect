@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.4.0] - 2026-11-30
+
 ### Added
 
 - `message_gap` provider event with `{ skipped }`, emitted when the SDK finds
@@ -23,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `late_response` with an `error` whose `data` is
   `{ reason: 'response_lost', skipped }`.
 - `ConnectionManager.getJoinEpoch()`, the number of completed channel joins.
+- A counter probe after every rejoin. When the dApp rejoins the channel (a socket
+  reconnect after a dropped network, or the restore after a reload) and the wallet
+  is in the channel, the SDK sends one encrypted JSON-RPC `qrl_accounts` read, which
+  the wallet answers locally with no approval. The answer is the next wallet
+  message, so a gap shows at once through the look-ahead and a request waiting on a
+  lost answer ends with `ResponseLostError` within one round trip of the rejoin,
+  not after the 5 minute request timeout. The answer is consumed by the SDK. No new
+  wire message type.
 
 ### Changed
 

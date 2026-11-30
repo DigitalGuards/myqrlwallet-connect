@@ -497,6 +497,61 @@ describe('ConnectionManager desync teardown', () => {
       });
     });
 
+    function rejoin(socket: MockSocketClient, participants: string[]): void {
+      socket.emit('reconnected', {
+        bufferedMessages: [],
+        channelPublicKey: null,
+        participants,
+        terminated: false,
+      });
+    }
+
+    it('probes the counters right after a rejoin and reveals a gap from the answer', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      const gap = vi.fn();
+      const responded = vi.fn();
+      cm.on('message_gap', gap);
+      cm.on('jsonrpc_response', responded);
+
+      rejoin(socket, ['wallet']);
+
+      await vi.waitFor(() => {
+        expect(kex.encryptMessage).toHaveBeenCalled();
+      });
+      const probe: unknown = JSON.parse(at(kex.encryptMessage.mock.calls, 0)[0]);
+      assert(isRecord(probe));
+      expect(probe).toMatchObject({ type: 'jsonrpc', method: 'qrl_accounts', params: [] });
+      expect(String(probe.id)).toMatch(/^qrlconnect-probe-/);
+
+      // The wallet answers; two of its earlier messages were lost.
+      kex.decryptMessage.mockImplementationOnce((_ciphertext, onSkipped) => {
+        onSkipped?.(2);
+        return Promise.resolve(
+          JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id: probe.id, result: [] })
+        );
+      });
+      socket.emit('message', walletCiphertext(cm));
+
+      await vi.waitFor(() => {
+        expect(gap).toHaveBeenCalledExactlyOnceWith({
+          skipped: 2,
+          answeredId: probe.id,
+          joinEpoch: cm.getJoinEpoch(),
+        });
+      });
+      // The probe answer is consumed here.
+      expect(responded).not.toHaveBeenCalled();
+    });
+
+    it('does not probe when the wallet is not in the channel after the rejoin', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      rejoin(socket, []);
+      await vi.waitFor(() => {
+        expect(cm.getStatus()).toBe(ConnectionStatus.WAITING);
+      });
+      expect(kex.encryptMessage).not.toHaveBeenCalled();
+    });
+
     it('still dispatches a message when a gap listener throws, and announces an unparsable one', async () => {
       const { cm, socket, kex } = await pairedManager();
       kex.decryptMessage
@@ -1150,9 +1205,10 @@ describe('ConnectionManager desync teardown', () => {
       'ciphertext-1',
       'ciphertext-2',
     ]);
-    expect(order.filter((entry) => entry === 'persist')).toHaveLength(2);
+    // The counter probe sent right after CONNECTED checkpoints its own send
+    // counter; the two receive checkpoints come before CONNECTED.
     const connectedIndex = order.indexOf(`status:${ConnectionStatus.CONNECTED}`);
-    expect(connectedIndex).toBeGreaterThan(order.lastIndexOf('persist'));
+    expect(order.slice(0, connectedIndex).filter((entry) => entry === 'persist')).toHaveLength(2);
     await Promise.resolve();
     expect(kex.decryptMessage).toHaveBeenCalledTimes(2);
   });

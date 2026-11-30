@@ -217,7 +217,9 @@ confirm it. A message handed to a socket that is closing (a page reload within
 a fraction of a second, a network that dropped before the relay noticed) never
 reaches the page. The SDK reads the next wallet message even when up to 4
 messages before it were lost, so the session keeps working. A gap of 5 or more
-lost messages still ends the session as before.
+lost messages still ends the session as before. After every rejoin of the channel
+the SDK sends one `qrl_accounts` read to the wallet, so a gap shows within one
+round trip of the rejoin even when the wallet sends nothing else.
 
 The lost messages went to a socket that closed before the page's latest channel
 join (a reconnect, or the restore after a reload). A request sent after that
