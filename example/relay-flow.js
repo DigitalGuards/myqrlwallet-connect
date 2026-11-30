@@ -1,0 +1,260 @@
+import { planDisconnect } from './demo-utils.js';
+
+/**
+ * The relay (QRL Connect) connection flow of the example: pairing, New
+ * Connection, Disconnect, the account request after a pairing, and what to do
+ * with a provider `disconnect` event. Kept free of the DOM and of the SDK
+ * imports so the whole flow can be driven by a test with a provider and plain
+ * callbacks.
+ *
+ * Every call this flow makes into the provider that resets or ends the pairing
+ * (getConnectionURI, newConnection, disconnect) is an own call. The provider
+ * emits a plain `disconnect` while such a call runs, and that event is the
+ * call's own doing: reacting to it, for example by pairing again from the
+ * handler, would start a second pairing call inside the first and strand the
+ * page without an account request. Events are ignored while an own call is in
+ * flight. The counter is released in a finally block, so no flag outlives a call.
+ *
+ * @param {object} deps
+ * @param {object} deps.qrl                    The QRLConnect provider.
+ * @param {object} deps.status                 ConnectionStatus values.
+ * @param {object} deps.relayInfo              EIP-6963 info of the relay wallet.
+ * @param {() => unknown} deps.getActive       The provider currently in use.
+ * @param {(provider: unknown, info: unknown) => void} deps.setActive
+ * @param {() => unknown} deps.getActiveInfo
+ * @param {object} deps.ui                     Callbacks into the page.
+ */
+export function createRelayFlow({
+  qrl,
+  status,
+  relayInfo,
+  getActive,
+  setActive,
+  getActiveInfo,
+  ui,
+}) {
+  let relayAccountRequest = null;
+  let ownCalls = 0;
+
+  async function ownCall(call) {
+    ownCalls += 1;
+    try {
+      return await call();
+    } finally {
+      ownCalls -= 1;
+    }
+  }
+
+  async function retireRelaySession(context) {
+    try {
+      await ownCall(() => qrl.disconnect());
+      return true;
+    } catch (err) {
+      ui.log(`${context}: ${err?.message ?? err}. The relay session is still active.`, 'error');
+      ui.setStatus('red', 'Disconnect failed - retry required');
+      ui.showDisconnectButton();
+      return false;
+    }
+  }
+
+  async function authorizeRelayAccount() {
+    if (getActive() !== qrl) return;
+
+    const cached = qrl.getAccounts();
+    if (cached.length === 1) {
+      ui.showConnectedUI(cached, getActiveInfo());
+      return;
+    }
+    if (relayAccountRequest) return relayAccountRequest;
+
+    const request = (async () => {
+      ui.log('Requesting account authorization from MyQRLWallet...', 'info');
+      ui.setStatus('yellow', 'Waiting for account approval...');
+      try {
+        const accounts = await ui.walletRequest(qrl, { method: 'qrl_requestAccounts' });
+        if (getActive() !== qrl) return;
+        if (!Array.isArray(accounts) || accounts.length !== 1) {
+          throw new Error('Wallet returned an invalid account list');
+        }
+        ui.log(
+          `Connected via MyQRLWallet: ${ui.accountForDisplay(accounts[0])}`,
+          'success',
+          accounts[0]
+        );
+        ui.setStatus('green', 'Connected via MyQRLWallet');
+        ui.showConnectedUI(accounts, getActiveInfo());
+      } catch (err) {
+        if (getActive() !== qrl) return;
+        ui.log(`Account authorization failed: ${err?.message ?? err}`, 'error');
+        ui.setStatus('red', 'Account authorization failed');
+        const retired = await retireRelaySession('Unable to retire the unauthorized session');
+        if (retired) ui.showDisconnectedUI();
+      }
+    })();
+
+    relayAccountRequest = request;
+    try {
+      await request;
+    } finally {
+      if (relayAccountRequest === request) relayAccountRequest = null;
+    }
+  }
+
+  function onConnect({ chainId }) {
+    ui.log(`Wallet connected (chainId: ${chainId})`, 'success');
+    ui.updateStatus(status.CONNECTED);
+    // A fresh SDK pairing is not authorized until the dApp explicitly asks.
+    // Cached reconnects resolve locally without another wallet prompt.
+    void authorizeRelayAccount();
+  }
+
+  async function onDisconnect({ code, message, reason }) {
+    const plan = planDisconnect({
+      reason,
+      relayActive: getActive() === qrl,
+      status: qrl.getStatus(),
+      ownCallInFlight: ownCalls > 0,
+      hasStoredSession: qrl.hasStoredSession(),
+    });
+
+    if (plan === 'own-call') return;
+
+    if (plan === 'ignore') {
+      // The reason belongs to a connection that a new pairing has replaced.
+      ui.log(`Ignoring "${message}": a new pairing is in progress.`, 'info');
+      return;
+    }
+
+    if (plan === 'show-not-restorable' || plan === 'show-owned-elsewhere') {
+      // Not restorable: the SDK already dropped the pairing, so show the picker
+      // and let the user pair again without reloading the page. Owned elsewhere:
+      // another tab owns the pairing and this tab leaves it alone, so nothing
+      // here can resume it.
+      ui.log(message, 'info');
+      ui.updateStatus(status.DISCONNECTED);
+      ui.showDisconnectedUI();
+      ui.setStatus('yellow', message);
+      return;
+    }
+
+    ui.log(`Wallet disconnected: ${message} (${code})`, 'error');
+    ui.updateStatus(status.DISCONNECTED);
+
+    if (plan === 'status-only') return;
+
+    if (plan === 'show-offline-hint') {
+      // The pairing is intact (the reconnect probe gave up on an absent
+      // wallet): any action revives it - the request is relay-buffered and, on
+      // mobile, deep-links the wallet app awake. Do NOT rotate to a fresh
+      // pairing here: that would orphan the wallet side's session.
+      ui.setStatus('yellow', 'Wallet app offline - an action (or opening MyQRLWallet) resumes it');
+      ui.log(
+        'Wallet unreachable right now; session kept. Sending a request reopens the app.',
+        'info'
+      );
+      return;
+    }
+
+    // Wallet-initiated disconnect (a terminate cleared the stored session):
+    // auto-regenerate QR so user can reconnect.
+    // Hide the picker: the user just had a relay session, so the QR is what
+    // belongs on screen.
+    ui.showDisconnectedUI();
+    ui.hidePicker();
+    ui.log('Regenerating QR code for reconnection...', 'info');
+    try {
+      setActive(qrl, relayInfo);
+      ui.syncApprovalWallet(relayInfo);
+      const uri = await ownCall(() => qrl.getConnectionURI());
+      await ui.showQR(uri);
+      ui.log(`QR ready. Scan to reconnect (channel: ${qrl.getChannelId()})`, 'info');
+      ui.updateStatus(status.WAITING);
+    } catch (err) {
+      // The old channel is already torn down: hide the stale QR / deep-link /
+      // copy affordances so a dead URI cannot be scanned, opened, or copied.
+      ui.showDisconnectedUI();
+      ui.updateStatus(status.DISCONNECTED);
+      ui.log(`Failed to regenerate QR: ${err.message}. Click the wallet again to retry.`, 'error');
+    }
+  }
+
+  /**
+   * The provider clears the authorized account whenever it ends a pairing: in
+   * its own reset (inside newConnection or getConnectionURI) and just before the
+   * disconnect of a pairing the wallet ended. An empty list therefore says the
+   * account is gone and nothing more. It must not reset the page: that would
+   * drop the active wallet, and the account request of the next pairing (and the
+   * regenerated QR after a wallet-ended pairing) would find nobody to act for.
+   */
+  function onAccountsChanged(accounts) {
+    if (getActive() !== qrl) return;
+    if (Array.isArray(accounts) && accounts.length === 0) {
+      if (ownCalls > 0) return;
+      ui.log('Accounts: none', 'info');
+      ui.clearAccount();
+      return;
+    }
+    ui.log(`Accounts: ${ui.accountListForDisplay(accounts)}`, 'success', accounts.join(', '));
+    ui.showConnectedUI(accounts, getActiveInfo());
+  }
+
+  /** Wire every provider event this flow owns. */
+  function attach() {
+    qrl.on('connect', onConnect);
+    qrl.on('disconnect', onDisconnect);
+    qrl.on('accountsChanged', onAccountsChanged);
+  }
+
+  async function connectViaRelay(detail) {
+    setActive(qrl, detail.info);
+    ui.syncApprovalWallet(detail.info);
+    ui.log('Creating connection via QRL Connect (mobile)...', 'info');
+    try {
+      const uri = await ownCall(() => qrl.getConnectionURI());
+      ui.log(`Connection URI generated (channel: ${qrl.getChannelId()})`, 'info');
+      if (qrl.isMobile()) {
+        const opened = await ui.tryOpenMobileDeepLink(uri, 'connect');
+        if (!opened) await ui.showMobileFallback(uri);
+      } else {
+        await ui.showQR(uri);
+      }
+      ui.updateStatus(status.WAITING);
+    } catch (err) {
+      ui.log(`Connection error: ${err.message}`, 'error');
+      ui.showDisconnectedUI();
+    }
+  }
+
+  async function newConnection() {
+    if (getActive() !== qrl) return;
+    ui.newConnectionBusy(true);
+    ui.log('Creating new connection (resetting existing session)...', 'info');
+    try {
+      const uri = await ownCall(() => qrl.newConnection());
+      ui.log(`New connection URI generated (channel: ${qrl.getChannelId()})`, 'info');
+      ui.newConnectionPairing();
+      if (qrl.isMobile()) {
+        const opened = await ui.tryOpenMobileDeepLink(uri, 'newConnection');
+        if (!opened) await ui.showMobileFallback(uri);
+      } else {
+        await ui.showQR(uri);
+      }
+      ui.updateStatus(status.WAITING);
+    } catch (err) {
+      ui.log(`New connection error: ${err.message}`, 'error');
+    } finally {
+      ui.newConnectionBusy(false);
+    }
+  }
+
+  return {
+    attach,
+    onConnect,
+    onDisconnect,
+    onAccountsChanged,
+    connectViaRelay,
+    newConnection,
+    retireRelaySession,
+    authorizeRelayAccount,
+  };
+}

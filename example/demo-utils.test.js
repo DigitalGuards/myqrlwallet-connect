@@ -3,6 +3,7 @@ import {
   canonicalChainId,
   makeTypedDemoPayload,
   parseQuanta,
+  planDisconnect,
   QRL_ZERO_ADDRESS,
 } from './demo-utils.js';
 
@@ -50,4 +51,50 @@ describe('example network and typed-data probe', () => {
       expect(() => canonicalChainId(value)).toThrow();
     }
   );
+});
+
+describe('planDisconnect', () => {
+  const base = {
+    reason: undefined,
+    relayActive: true,
+    status: 'disconnected',
+    ownCallInFlight: false,
+    hasStoredSession: false,
+  };
+
+  it('ignores every event while the example\'s own pairing call runs', () => {
+    for (const reason of [undefined, 'session_not_restorable', 'owned_by_another_tab', 'wallet_away']) {
+      expect(planDisconnect({ ...base, reason, ownCallInFlight: true })).toBe('own-call');
+    }
+  });
+
+  it('resets the page for a dropped pairing and for another tab, with different lines', () => {
+    expect(planDisconnect({ ...base, reason: 'session_not_restorable' })).toBe('show-not-restorable');
+    expect(planDisconnect({ ...base, reason: 'owned_by_another_tab' })).toBe('show-owned-elsewhere');
+  });
+
+  it('ignores a reason that arrives after a new pairing has started', () => {
+    for (const status of ['connecting', 'waiting', 'key_exchange', 'connected', 'reconnecting']) {
+      expect(planDisconnect({ ...base, reason: 'session_not_restorable', status })).toBe('ignore');
+      expect(planDisconnect({ ...base, reason: 'owned_by_another_tab', status })).toBe('ignore');
+    }
+  });
+
+  it('never shows the resume hint for another tab, even with a stored session', () => {
+    expect(
+      planDisconnect({ ...base, reason: 'owned_by_another_tab', hasStoredSession: true })
+    ).toBe('show-owned-elsewhere');
+  });
+
+  it('keeps the resume hint for a wallet that is away', () => {
+    expect(planDisconnect({ ...base, reason: 'wallet_away', hasStoredSession: true })).toBe(
+      'show-offline-hint'
+    );
+    expect(planDisconnect({ ...base, hasStoredSession: true })).toBe('show-offline-hint');
+  });
+
+  it('regenerates after a wallet-initiated disconnect and reports other pages as status only', () => {
+    expect(planDisconnect(base)).toBe('regenerate');
+    expect(planDisconnect({ ...base, relayActive: false })).toBe('status-only');
+  });
 });

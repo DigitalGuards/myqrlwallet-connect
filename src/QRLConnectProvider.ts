@@ -20,11 +20,15 @@ import { isMobileBrowser, getAppStoreUrl, attemptWalletRedirect } from './utils/
 import { setDebug } from './utils/logger.js';
 import { randomUuid } from './crypto/primitives.js';
 import {
+  type DisconnectReason,
   type JsonRpcResponse,
   type PendingRequest,
   type ProviderEvents,
   type QRLConnectOptions,
   ConnectionStatus,
+  SESSION_NOT_RESTORABLE_MESSAGE,
+  SessionNotRestorableError,
+  SessionOwnedByAnotherTabError,
 } from './types.js';
 
 /**
@@ -279,6 +283,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   // channel once the stale ensureChannelJoined() promise settled.
   private requestGeneration = 0;
   private requestCancellationMessage = 'Connection changed while request was pending';
+  private requestCancelledAsNotRestorable = false;
   private lifecycleTransition: 'reset' | 'disconnect' | null = null;
   private disconnectInFlight: Promise<void> | null = null;
   private restrictedRequestActive = false;
@@ -420,10 +425,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       }
 
       if (status === ConnectionStatus.DISCONNECTED) {
-        this.emit('disconnect', {
-          code: 4900,
-          message: 'Disconnected from QRL Wallet',
-        });
+        this.emitDisconnect(this.connectionManager.getDisconnectReason());
       }
     });
 
@@ -448,6 +450,27 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       this.cancelAllRequests(new Error('Connection to QRL Wallet lost'));
     });
 
+    this.connectionManager.on('disconnect_reason', (reason) => {
+      this.emitDisconnect(reason);
+    });
+
+    this.connectionManager.on('session_not_restorable', () => {
+      // The relay refused the stored pairing. Requests waiting on it can never
+      // be answered. The disconnect event that follows carries the reason.
+      // A reset or disconnect in flight has cancelled the requests already and
+      // owns the listeners and the events.
+      if (this.lifecycleTransition !== null) return;
+      this.cancelAllRequests(new SessionNotRestorableError());
+      this.clearAllInflight();
+      // The dropped pairing must not be woken by a later focus or online event.
+      // getConnectionURI() and newConnection() re-arm the listeners.
+      this.teardownResumeListeners();
+      if (this.connectionManager.getStatus() === ConnectionStatus.DISCONNECTED) {
+        // No status change will follow, so the event goes out now.
+        this.emitDisconnect('session_not_restorable');
+      }
+    });
+
     this.connectionManager.on('session_terminated', () => {
       // The wallet terminated the pairing (or a tombstone was observed on
       // join): buffered/in-flight requests can never be answered. Fail them
@@ -455,6 +478,33 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       this.cancelAllRequests(new Error('Session terminated by wallet'));
       this.clearAllInflight();
     });
+  }
+
+  private emitDisconnect(reason: DisconnectReason | null): void {
+    // While this provider resets (newConnection, getConnectionURI) or
+    // disconnects, the caller already chose to leave the old pairing. Its
+    // refusal is no news, and a reasoned event arriving in the middle of the
+    // new pairing would make an app reset a page that is pairing. The caller
+    // gets the plain disconnect that a reset has always produced.
+    if (this.lifecycleTransition !== null && reason === 'session_not_restorable') reason = null;
+    this.emit(
+      'disconnect',
+      reason === 'session_not_restorable'
+        ? { code: 4900, message: SESSION_NOT_RESTORABLE_MESSAGE, reason }
+        : reason === 'owned_by_another_tab'
+          ? { code: 4900, message: new SessionOwnedByAnotherTabError().message, reason }
+          : reason === 'wallet_away'
+            ? { code: 4900, message: 'Disconnected from QRL Wallet', reason }
+            : { code: 4900, message: 'Disconnected from QRL Wallet' }
+    );
+  }
+
+  /**
+   * Why the connection is DISCONNECTED when that has a specific cause (see
+   * `DisconnectReason`), otherwise null.
+   */
+  getDisconnectReason(): DisconnectReason | null {
+    return this.connectionManager.getDisconnectReason();
   }
 
   private async handleJsonRpcResponse(response: JsonRpcResponse): Promise<void> {
@@ -545,6 +595,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   private cancelAllRequests(error: Error): void {
     this.requestGeneration++;
     this.requestCancellationMessage = error.message;
+    this.requestCancelledAsNotRestorable = error instanceof SessionNotRestorableError;
     for (const [, pending] of this.pendingRequests) pending.reject(error);
     this.pendingRequests.clear();
     for (const queued of this.restrictedRequestQueue) queued.reject(error);
@@ -552,9 +603,23 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   }
 
   private assertRequestGeneration(generation: number): void {
-    if (generation !== this.requestGeneration) {
-      throw new Error(this.requestCancellationMessage);
+    if (generation !== this.requestGeneration) throw this.cancellationError();
+  }
+
+  /**
+   * A failed pairing attempt that left no pairing and no stored session has
+   * nothing for a focus or online event to resume.
+   */
+  private releaseResumeListenersIfUnpaired(): void {
+    if (!this.connectionManager.isPaired() && !this.connectionManager.hasStoredSession()) {
+      this.teardownResumeListeners();
     }
+  }
+
+  private cancellationError(): Error {
+    return this.requestCancelledAsNotRestorable
+      ? new SessionNotRestorableError()
+      : new Error(this.requestCancellationMessage);
   }
 
   private isCurrentChain(expected: string): boolean {
@@ -585,7 +650,13 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       // Re-arm the foreground-resume listeners in case a prior disconnect tore
       // them down and the dApp is re-pairing on this same provider instance.
       this.setupResumeListeners();
-      return await this.connectionManager.getConnectionURI();
+      const uri = await this.connectionManager.getConnectionURI();
+      // A refused restore that ended during the call tore the listeners down.
+      this.setupResumeListeners();
+      return uri;
+    } catch (err) {
+      this.releaseResumeListenersIfUnpaired();
+      throw err;
     } finally {
       this.lifecycleTransition = null;
     }
@@ -613,9 +684,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
     if (!isValidJsonRpcMethod(method)) {
       throw new Error('Invalid JSON-RPC method');
     }
-    if (this.lifecycleTransition) {
-      throw new Error(this.requestCancellationMessage);
-    }
+    if (this.lifecycleTransition) throw this.cancellationError();
 
     // Handle some methods locally
     if (method === 'qrl_chainId') {
@@ -739,6 +808,9 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       const joined = await this.connectionManager.ensureChannelJoined();
       this.assertRequestGeneration(generation);
       if (!joined) {
+        const reason = this.connectionManager.getDisconnectReason();
+        if (reason === 'owned_by_another_tab') throw new SessionOwnedByAnotherTabError();
+        if (reason === 'session_not_restorable') throw new SessionNotRestorableError();
         throw new Error('Not connected to QRL Wallet');
       }
     }
@@ -998,7 +1070,12 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       // before we rotate the socket. Wallet side sees instant disconnect.
       await this.connectionManager.resetForNewChannel();
       this.setupResumeListeners();
-      return await this.connectionManager.getConnectionURI();
+      const uri = await this.connectionManager.getConnectionURI();
+      this.setupResumeListeners();
+      return uri;
+    } catch (err) {
+      this.releaseResumeListenersIfUnpaired();
+      throw err;
     } finally {
       this.lifecycleTransition = null;
     }

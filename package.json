@@ -1,6 +1,6 @@
 {
   "name": "@qrlwallet/connect",
-  "version": "5.2.1",
+  "version": "5.3.0",
   "packageManager": "npm@10.9.8",
   "description": "Connect your dApp to QRL Wallet via QR code or deep link",
   "main": "dist/index.js",
@@ -17,6 +17,7 @@
     "typecheck:test": "tsc --noEmit -p tsconfig.eslint.json",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:e2e:restore": "node test-e2e-restore.mjs",
     "lint": "eslint --config eslint.config.mjs src test scripts \"*.mjs\" vitest.config.ts --report-unused-disable-directives --max-warnings 0",
     "lint:fix": "eslint --config eslint.config.mjs src test scripts \"*.mjs\" vitest.config.ts --report-unused-disable-directives --max-warnings 0 --fix",
     "format": "prettier --write src/",

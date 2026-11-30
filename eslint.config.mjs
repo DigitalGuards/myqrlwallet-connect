@@ -105,7 +105,7 @@ export const baseConfig = [
     },
   },
   {
-    files: ['example/*.js', 'test-e2e.mjs'],
+    files: ['example/*.js', 'test-e2e.mjs', 'test-e2e-restore.mjs'],
     rules: { 'no-console': 'error' },
   },
   {
@@ -131,7 +131,7 @@ export const baseConfig = [
   {
     // The E2E harness runs in Node and reports progress and failures to the
     // terminal. Its console diagnostics are the command-line interface.
-    files: ['test-e2e.mjs'],
+    files: ['test-e2e.mjs', 'test-e2e-restore.mjs'],
     rules: { 'no-console': 'off' },
   },
 ];

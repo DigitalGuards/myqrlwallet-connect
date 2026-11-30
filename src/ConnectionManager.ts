@@ -12,7 +12,7 @@ import {
   type PersistedSession,
   type SynAckMessage,
 } from './KeyExchange.js';
-import { SocketClient, type JoinResult } from './SocketClient.js';
+import { SocketClient, RelayJoinRefusedError, type JoinResult } from './SocketClient.js';
 import {
   DEFAULT_RELAY_URL,
   STORAGE_KEY_PREFIX,
@@ -32,6 +32,7 @@ import {
   DIR_DAPP_TX,
   DIR_WALLET_TX,
   ML_KEM_768_CT_LEN,
+  ML_KEM_768_PK_LEN,
   isCanonicalBase64OfLength,
   toBase64,
 } from './PQCrypto.js';
@@ -41,12 +42,14 @@ import { log, warn, error as logError } from './utils/logger.js';
 import {
   type DAppMetadata,
   type DAppSession,
+  type DisconnectReason,
   type RelayMessage,
   type JsonRpcRequest,
   type JsonRpcResponse,
   ConnectionStatus,
   KeyExchangeMessageType,
   MessageType,
+  SessionOwnedByAnotherTabError,
 } from './types.js';
 
 const DAPP_PARTICIPANT_CONFLICT_ERROR_MSG = 'dapp participant is already connected';
@@ -309,6 +312,12 @@ function parseStoredSession(raw: string): DAppSession | null {
   }
   const keyExchange = parsePersistedKex(v.keyExchange);
   const dappMetadata = parseDAppMetadata(v.dappMetadata);
+  // Optional: records written before 5.3.0 carry no key. A value that is not a
+  // canonical ML-KEM-768 public key counts as absent. The record stays valid and
+  // the relay's refusal then drops it through the owning tab.
+  const dappPublicKey = isCanonicalBase64OfLength(v.dappPublicKey, ML_KEM_768_PK_LEN)
+    ? v.dappPublicKey
+    : undefined;
   if (
     keyExchange?.cid !== encodedChannelId ||
     !dappMetadata ||
@@ -325,8 +334,10 @@ function parseStoredSession(raw: string): DAppSession | null {
     chainId: parsedChainId,
     createdAt: v.createdAt,
     lastActivity: v.lastActivity,
+    ...(dappPublicKey === undefined ? {} : { dappPublicKey }),
   };
 }
+
 // Best-effort cap: give the outbound TERMINATE up to this long to land on
 // the relay before we tear the socket down. Matches the wallet side.
 const TERMINATE_SEND_TIMEOUT_MS = 800;
@@ -345,6 +356,17 @@ interface ConnectionManagerEvents {
    * instead of running out the full request timeout.
    */
   session_terminated: () => void;
+  /**
+   * The stored pairing cannot be rejoined: the relay refused its channel on
+   * the dApp key binding. The session was dropped locally and the manager is
+   * disconnected and ready for a fresh pairing.
+   */
+  session_not_restorable: () => void;
+  /**
+   * A reason became known while the status was already DISCONNECTED, so no
+   * status change carries it.
+   */
+  disconnect_reason: (reason: DisconnectReason) => void;
   error: (error: Error) => void;
 }
 
@@ -379,6 +401,15 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   private readonly persistenceEnabled: boolean;
   private readonly sessionOwnership: SessionOwnership | null;
   private persistenceBroken = false;
+  private lifecycleEpoch = 0;
+  // Retirements of a relay channel in progress (disconnect, reset).
+  private retirementsRunning = 0;
+  private disconnectReason: DisconnectReason | null = null;
+  // Counts the times a session ended under a running retirement: the relay
+  // reported the channel closed (a 'close' event or a tombstone on join), or the
+  // SDK dropped a session the relay refused. disconnect() and
+  // resetForNewChannel() compare it across their awaits.
+  private sessionEndsObserved = 0;
   private sessionCreatedAt = Date.now();
   private sessionGeneration = 0;
   private consecutiveDecryptFailures = 0;
@@ -478,6 +509,12 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
 
     socketClient.on('error', (err) => {
       if (!isCurrentSocket()) return;
+      if (err instanceof RelayJoinRefusedError) {
+        // An automatic rejoin was refused on the key binding: this channel can
+        // never be joined again by this record.
+        this.dropUnrestorableSession();
+        return;
+      }
       this.emit('error', err);
     });
 
@@ -586,11 +623,14 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
    * Returns a `qrlconnect://?q=…` URI safe for QR-rendering or deep-link.
    */
   async getConnectionURI(retryOnConflict = true): Promise<string> {
-    const acquisitionGeneration = this.sessionGeneration;
+    // Public lifecycle calls (this one, resetForNewChannel, disconnect) advance
+    // the epoch. The restore's own bookkeeping does not, so a restore that
+    // settles while this call waits for the lock does not abort the pairing.
+    const lifecycleEpoch = ++this.lifecycleEpoch;
     if (!(await this.acquireSessionOwnership())) {
-      throw new Error('This QRL Connect session is active in another browser tab');
+      throw new SessionOwnedByAnotherTabError();
     }
-    if (this.sessionGeneration !== acquisitionGeneration) {
+    if (this.lifecycleEpoch !== lifecycleEpoch) {
       throw new Error('QRL Connect session changed while browser-tab ownership was pending');
     }
 
@@ -605,6 +645,9 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         this.keyExchange !== null)
     ) {
       await this.resetForNewChannel();
+      // A restore that ended while the channel was being retired released the
+      // lock. The pairing about to be issued needs it for its first persist.
+      if (!(await this.acquireSessionOwnership())) throw new SessionOwnedByAnotherTabError();
     }
 
     // A fresh QR is a new cryptographic generation. Retire the prior transport
@@ -652,7 +695,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
 
       // PQP3 uploads only the KEM public key to the relay. The capability
       // remains in this generation and its eventual QR/deep-link URI.
-      context.socketClient.setPublicKey(toBase64(pk));
+      context.socketClient.setChannelPublicKey(context.channelId, toBase64(pk));
 
       context.socketClient.connect();
       try {
@@ -747,7 +790,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
 
     const acquisitionGeneration = this.sessionGeneration;
     if (!(await this.acquireSessionOwnership())) {
-      this.setStatus(ConnectionStatus.DISCONNECTED);
+      this.setStatus(ConnectionStatus.DISCONNECTED, 'owned_by_another_tab');
       return false;
     }
     // resetForNewChannel(), getConnectionURI(), or disconnect() may have
@@ -775,6 +818,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       return false;
     }
     this.pendingRestore = latest;
+    this.registerStoredChannelKey(latest);
     this.channelId = latest.channelId;
     this.connectedAccounts = latest.connectedAccounts;
     this.chainId = latest.chainId;
@@ -878,9 +922,59 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       return true;
     } catch (err) {
       if (!this.isSessionWorkCurrent(context)) return false;
+      if (err instanceof RelayJoinRefusedError) {
+        warn('ConnectionManager', `Relay refused the stored channel (${err.code}); dropping it`);
+        this.dropUnrestorableSession();
+        return false;
+      }
       logError('ConnectionManager', 'Reconnect failed:', err);
-      this.setStatus(ConnectionStatus.DISCONNECTED);
+      this.setStatus(ConnectionStatus.DISCONNECTED, 'wallet_away');
       return false;
+    }
+  }
+
+  /**
+   * The relay holds a dApp key for the stored channel and this record cannot
+   * present it: the record was written by a version that did not persist the
+   * key, or the key differs. No join of that channel can succeed, so keeping
+   * the record would only strand the dApp in a state that reports an offline
+   * wallet. Drop it, leave a clean disconnected state, and tell the caller why.
+   */
+  private dropUnrestorableSession(): void {
+    this.sessionEndsObserved++;
+    this.invalidateSessionWork();
+    this.clearReconnectProbe();
+    this.clearUnresponsiveTimer();
+    this.walletPresent = false;
+    this.consecutiveDecryptFailures = 0;
+    this.pendingRestore = null;
+    this.keyExchange = null;
+    const accountsWereAuthorized = this.connectedAccounts.length > 0;
+    this.connectedAccounts = [];
+    if (accountsWereAuthorized) this.emit('accounts_changed', []);
+    this.socketClient.leaveChannel();
+    this.socketClient.disconnect();
+    const storageInvalidated = this.clearSession();
+    if (storageInvalidated) {
+      void this.releaseSessionOwnership();
+    } else {
+      this.emit(
+        'error',
+        new Error('Unable to invalidate stored session; retaining browser-tab ownership')
+      );
+    }
+    this.channelId = randomUuid();
+    this.socketClient = new SocketClient(this.relayUrl, 'dapp');
+    this.setupSocketListeners();
+    this.disconnectReason = 'session_not_restorable';
+    this.emit('session_not_restorable');
+    this.setStatus(ConnectionStatus.DISCONNECTED, 'session_not_restorable');
+  }
+
+  /** Hand the persisted dApp key of a stored channel to the socket client. */
+  private registerStoredChannelKey(stored: DAppSession | null): void {
+    if (stored?.dappPublicKey) {
+      this.socketClient.setChannelPublicKey(stored.channelId, stored.dappPublicKey);
     }
   }
 
@@ -959,6 +1053,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
    * DISCONNECTED so the consumer drops to a fresh-pairing UI.
    */
   private handleSessionTerminated(relayRetired: boolean): void {
+    if (relayRetired) this.sessionEndsObserved++;
     this.invalidateSessionWork();
     this.clearReconnectProbe();
     this.clearUnresponsiveTimer();
@@ -1013,7 +1108,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       // terminate is what clears it).
       this.socketClient.leaveChannel();
       this.socketClient.disconnect();
-      this.setStatus(ConnectionStatus.DISCONNECTED);
+      this.setStatus(ConnectionStatus.DISCONNECTED, 'wallet_away');
     }, RECONNECT_WALLET_PROBE_MS);
   }
 
@@ -1149,12 +1244,67 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
 
     if (!this.socketClient.isConnected() || socketChannelId !== channelId) {
       this.socketClient.connect();
-      const result = await this.socketClient.joinChannel(channelId);
-      if (result.terminated) {
-        return { hadRelayChannel: true, alreadyRetired: true };
+      try {
+        const result = await this.socketClient.joinChannel(channelId);
+        if (result.terminated) {
+          return { hadRelayChannel: true, alreadyRetired: true };
+        }
+      } catch (err) {
+        if (err instanceof RelayJoinRefusedError) {
+          // The relay holds a dApp key for this channel that this record cannot
+          // present, so the channel can neither be joined nor closed from here.
+          // The relay keeps it and a wallet that is still joined ends its side
+          // on its own stale-session timer. For dapp_key_mismatch the stored
+          // key differs from the bound one, which this browser cannot resolve,
+          // so a new pairing is the only way forward. Nothing more can be done
+          // for this channel from here.
+          warn(
+            'ConnectionManager',
+            `Relay refused the stored channel (${err.code}); it cannot be retired from this session`
+          );
+          return { hadRelayChannel: false, alreadyRetired: false };
+        }
+        throw err;
       }
     }
     return { hadRelayChannel: true, alreadyRetired: false };
+  }
+
+  /**
+   * A stored record this tab has not claimed belongs to whichever tab holds its
+   * Web Lock. Retiring it from here would tombstone the owner's channel and wipe
+   * the owner's record, so wait for the lock answer first (a restore that is
+   * still deciding shares the same answer) and refuse when another tab has it.
+   * The stored key reaches the socket client only after the lock is won.
+   */
+  private async claimStoredSessionOrThrow(): Promise<void> {
+    // A restore that is still deciding is cancelled: this call owns the
+    // session's fate from here on, and the restore must not hydrate it.
+    if (this.restoreInFlight !== null) this.invalidateSessionWork();
+    if (!(await this.acquireSessionOwnership())) this.refuseNotOwner();
+    const latest = this.readStoredSession();
+    if (!latest) {
+      this.pendingRestore = null;
+      return;
+    }
+    this.pendingRestore = latest;
+    this.channelId = latest.channelId;
+    this.registerStoredChannelKey(latest);
+  }
+
+  private refuseNotOwner(): never {
+    this.setStatus(ConnectionStatus.DISCONNECTED, 'owned_by_another_tab');
+    throw new SessionOwnedByAnotherTabError();
+  }
+
+  /**
+   * True when this tab owns the stored record's lock or takes it now. Only such
+   * a tab may remove the record, whether or not it paired anything itself.
+   */
+  private async mayChangeStoredSession(): Promise<boolean> {
+    if (!this.persistenceEnabled) return true;
+    if (this.sessionOwnership?.isOwned()) return true;
+    return this.acquireSessionOwnership();
   }
 
   /**
@@ -1163,20 +1313,45 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
    * getConnectionURI() to be called again.
    */
   async resetForNewChannel(): Promise<void> {
+    this.lifecycleEpoch++;
     this.clearUnresponsiveTimer();
     this.clearReconnectProbe();
     this.walletPresent = false;
 
-    const retirement = await this.prepareRelayChannelForRetirement();
+    if (this.pendingRestore !== null) await this.claimStoredSessionOrThrow();
+    else if (!(await this.mayChangeStoredSession())) this.refuseNotOwner();
+    const endsBefore = this.sessionEndsObserved;
+    let retirement: { hadRelayChannel: boolean; alreadyRetired: boolean };
+    this.retirementsRunning++;
+    try {
+      retirement = await this.prepareRelayChannelForRetirement();
+    } catch (err) {
+      // A session that ended under the join (dropped, or reported terminated)
+      // has nothing left to retire.
+      if (this.sessionEndsObserved === endsBefore) {
+        this.retirementsRunning--;
+        // A transient failure (network, timeout, a live participant): keep the
+        // stored session and the tab's ownership so a later attempt can retire it.
+        throw new Error('Unable to retire the previous relay channel', { cause: err });
+      }
+      retirement = { hadRelayChannel: false, alreadyRetired: true };
+    }
     let relayRetired = retirement.alreadyRetired;
     try {
-      if (!relayRetired) {
+      if (!relayRetired && retirement.hadRelayChannel) {
         await this.flushTerminate();
         relayRetired = await this.socketClient.closeChannel();
       }
     } catch (err) {
       logError('ConnectionManager', 'Failed to tombstone reset channel:', err);
+    } finally {
+      this.retirementsRunning--;
     }
+    // The wallet may answer our TERMINATE by closing the channel first. The
+    // relay then tears this socket down on its close event, our own close finds
+    // nothing to close, and the tombstone is nevertheless in place. A session
+    // the SDK dropped during the retirement leaves nothing to retire either.
+    if (!relayRetired && this.sessionEndsObserved !== endsBefore) relayRetired = true;
     if (retirement.hadRelayChannel && !relayRetired) {
       throw new Error('Unable to retire the previous relay channel');
     }
@@ -1208,15 +1383,21 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   }
 
   async disconnect(): Promise<void> {
+    this.lifecycleEpoch++;
     this.clearUnresponsiveTimer();
     this.clearReconnectProbe();
     this.walletPresent = false;
 
+    let mayChangeStorage = true;
+    if (this.pendingRestore !== null) await this.claimStoredSessionOrThrow();
+    else mayChangeStorage = await this.mayChangeStoredSession();
     let hadRelayChannel =
       this.socketClient.getChannelId() !== null ||
       this.pendingRestore !== null ||
       this.keyExchange !== null;
     let relayRetired = false;
+    const endsBefore = this.sessionEndsObserved;
+    this.retirementsRunning++;
     try {
       const retirement = await this.prepareRelayChannelForRetirement();
       hadRelayChannel = retirement.hadRelayChannel;
@@ -1227,7 +1408,11 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       }
     } catch (err) {
       logError('ConnectionManager', 'Failed to tombstone disconnected channel:', err);
+    } finally {
+      this.retirementsRunning--;
     }
+    // See resetForNewChannel(): the wallet's own close can win the race.
+    if (!relayRetired && this.sessionEndsObserved !== endsBefore) relayRetired = true;
     if (hadRelayChannel && !relayRetired) {
       throw new Error('Unable to retire the relay channel');
     }
@@ -1235,7 +1420,8 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     this.invalidateSessionWork();
     this.socketClient.leaveChannel();
     this.socketClient.disconnect();
-    const storageInvalidated = this.clearSession();
+    // A tab that owns nothing leaves the record to the tab that does.
+    const storageInvalidated = mayChangeStorage ? this.clearSession() : true;
     this.connectedAccounts = [];
     // Fully terminate the session: without clearing these, a later
     // visibilitychange/online resume() would re-open the socket and re-join
@@ -1529,6 +1715,15 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       }
 
       case MessageType.TERMINATE: {
+        if (this.retirementsRunning > 0) {
+          // The wallet answers our own TERMINATE with its goodbye while this
+          // tab is retiring the channel. The retirement tears everything down
+          // itself and still has its close in flight, so the goodbye must not
+          // abort it. A wallet that ended its side leaves nothing to retire.
+          log('ConnectionManager', 'Wallet goodbye during our retirement');
+          this.sessionEndsObserved++;
+          break;
+        }
         log('ConnectionManager', 'Received terminate from wallet');
         // Also create the durable relay tombstone. If localStorage cannot be
         // invalidated, a later reload is still unable to resume this channel.
@@ -1648,10 +1843,23 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     }
   }
 
-  private setStatus(status: ConnectionStatus): void {
+  /** Why the manager is DISCONNECTED, when that has a more specific cause. */
+  getDisconnectReason(): DisconnectReason | null {
+    return this.disconnectReason;
+  }
+
+  private setStatus(status: ConnectionStatus, reason: DisconnectReason | null = null): void {
+    const previousReason = this.disconnectReason;
+    this.disconnectReason = status === ConnectionStatus.DISCONNECTED ? reason : null;
+    // A tab that never left DISCONNECTED still has to hear a new reason
+    // (for example that another tab owns the session).
+    const newReason =
+      status === ConnectionStatus.DISCONNECTED && reason !== null && reason !== previousReason;
     if (this.status !== status) {
       this.status = status;
       this.emit('status_changed', status);
+    } else if (newReason) {
+      this.emit('disconnect_reason', reason);
     }
   }
 
@@ -1744,10 +1952,12 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       throw new Error('Browser-tab ownership changed while persisting AEAD counters');
     }
 
+    const dappPublicKey = context.socketClient.getChannelPublicKey(context.channelId);
     const session: DAppSession = {
       version: 5,
       channelId: context.channelId,
       keyExchange: persistedKex,
+      ...(dappPublicKey ? { dappPublicKey } : {}),
       dappMetadata: this.dappMetadata,
       connectedAccounts: this.connectedAccounts,
       chainId: this.chainId,

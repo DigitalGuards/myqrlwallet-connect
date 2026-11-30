@@ -2,7 +2,7 @@ export { QRLConnectProvider, QRL_CONNECT_PROVIDER_INFO } from './QRLConnectProvi
 export { ConnectionManager } from './ConnectionManager.js';
 export { isUserRejection } from './utils/userRejection.js';
 export { KeyExchange } from './KeyExchange.js';
-export { SocketClient } from './SocketClient.js';
+export { SocketClient, RelayJoinRefusedError, type RelayJoinRefusalCode } from './SocketClient.js';
 
 export {
   type DAppMetadata,
@@ -13,6 +13,7 @@ export {
   type QRLConnectOptions,
   type EIP6963ProviderInfoOverride,
   type ProviderEvents,
+  type DisconnectReason,
   type RelayMessage,
   type QrlSigningSchemeVersion,
   type QrlSigningResult,
@@ -28,6 +29,8 @@ export {
   type QrlSignTypedDataParams,
   type QrlTypedDataPayload,
   ConnectionStatus,
+  SessionNotRestorableError,
+  SessionOwnedByAnotherTabError,
   KeyExchangeMessageType,
   MessageType,
 } from './types.js';

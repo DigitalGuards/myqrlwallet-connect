@@ -7,6 +7,149 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.3.0] - 2026-11-29
+
+### Fixed
+
+- A paired session could not be restored after a page reload or a browser
+  restart. The relay binds the dApp's ML-KEM public key to a channel and
+  requires every later dApp join of that channel to present it. The SDK sent
+  the key only for the pairing made in the current page, so a session rebuilt
+  from storage rejoined without it and the relay refused: the dApp showed the
+  wallet as offline, requests failed with "Not connected to QRL Wallet", and
+  `disconnect()` failed with "Unable to retire the relay channel". The stored
+  session now carries the key, and every dApp join of a channel presents that
+  channel's key: the first join, the restore, the join that retires the
+  channel in `disconnect()` and `newConnection()`, and the automatic rejoin
+  after a socket reconnect. The record stays version 5. Records written by
+  earlier versions still load. A stored key that is not a canonical ML-KEM-768
+  public key counts as absent. A tab hands the stored key to its socket client
+  only after it owns the session.
+- A session stored by an earlier version has no key. When the relay still holds
+  a key for its channel, the relay refuses the join and the session cannot be
+  restored. The SDK now drops that session locally, releases its Web Lock, ends
+  in the disconnected state, and `newConnection()` and `getConnectionURI()` work
+  at once on the same provider. A refusal that arrives while a retirement or a
+  new pairing is running counts as nothing left to retire, and the new pairing
+  keeps its lock. `disconnect()` and `newConnection()` on such a session end
+  without an error. The relay never hears from this browser about that channel:
+  it keeps the channel, a wallet that is still joined ends its side on its own
+  stale-session timer (measured at 90 to 105 seconds after the dApp socket left),
+  and the relay removes the channel on its own expiry. For `dapp_key_mismatch`
+  the relay holds a different key than the stored one, which this browser cannot
+  resolve, so a new pairing is the only way forward. If the relay was restarted
+  and holds no key for the channel, the earlier record restores as before.
+- `disconnect()` and `newConnection()` could fail with "Unable to retire the
+  relay channel" on a session that had never been reloaded. When the wallet
+  answered the dApp's TERMINATE by closing the channel before the dApp's own
+  close reached the relay, the relay told the dApp the channel was closed and
+  the dApp's own close then found nothing to close. The channel was retired
+  all the same. A close that the relay itself reports during the retirement now
+  counts as retired.
+- A relay channel that cannot be retired is handled in the SDK. A refusal on
+  the dApp key binding is permanent: the local session is dropped, the Web Lock
+  is released, and `newConnection()` continues to the new pairing. Any other
+  failure (network, timeout, a live participant) is transient: the stored
+  session and the tab's ownership are kept, the call rejects with "Unable to
+  retire the relay channel" (or "...previous relay channel"), and a later
+  `disconnect()` can still tombstone the channel.
+- `disconnect()` and `newConnection()` no longer fail with "Unable to retire the
+  relay channel" when the wallet answers the dApp's TERMINATE with its own
+  TERMINATE and a leave. The wallet's goodbye used to reach the dApp while its
+  own close was in flight, tear the socket down with the pending acknowledgement
+  and abort the retirement. A goodbye that arrives during a retirement is now
+  left to the retirement, which still ends with the relay tombstone, and it
+  counts as nothing left to retire when the wallet ended its side.
+- A `session_not_restorable` refusal that is delivered while `newConnection()`,
+  `getConnectionURI()` or `disconnect()` is running no longer produces a
+  reasoned `disconnect` event. The caller already chose to leave the old
+  pairing, and an app that reset its page on that event cancelled the new
+  pairing's account request. The caller gets the plain `disconnect` that a
+  reset has always produced. The example also ignores a reasoned event that
+  arrives after the provider has left the disconnected state.
+- The example no longer starts a second pairing from its `disconnect` handler
+  while its own `newConnection()`, `getConnectionURI()` or `disconnect()` call
+  is running. That second call rejected, the failure path reset the page, and
+  the page then skipped the account request of the new pairing: New Connection
+  ended with an empty account field. The relay flow of the example moved to
+  `example/relay-flow.js` and is tested through the real provider.
+- A tab that does not own the stored session no longer changes it.
+  `disconnect()` and `newConnection()` wait for the lock answer before any join,
+  close or storage write, including while the tab's own restore is still
+  deciding, and reject with `SessionOwnedByAnotherTabError` when another tab
+  owns the session. A tab that was constructed before another tab paired no
+  longer removes that tab's record: its `newConnection()` rejects the same way
+  and its `disconnect()` leaves the record alone.
+- Dropping a session also removes the foreground and online listeners of that
+  session, and a failed pairing attempt that leaves nothing stored removes them
+  too. `getConnectionURI()` and `newConnection()` arm them again, also when a
+  refusal arrived during the call.
+
+### Added
+
+- The `disconnect` event carries an optional `reason`, also readable with
+  `getDisconnectReason()` while the status is `disconnected`. Match on `reason`
+  and on the `code` of the errors below. The message text is for display only.
+  - `session_not_restorable`: the relay refused the stored pairing and the SDK
+    dropped it, released its Web Lock and cleared its storage. Pair again with
+    `getConnectionURI()` or `newConnection()` on the same provider.
+  - `wallet_away`: the pairing is intact and kept. The wallet did not rejoin
+    within the probe window, or the relay could not be reached. Any request
+    resumes it.
+  - `owned_by_another_tab`: another tab of the site owns the stored pairing.
+    This tab does not change the record or the relay channel.
+  - No `reason`: an explicit `disconnect()`, a wallet TERMINATE, or a failed
+    pairing attempt.
+
+  A `disconnect` event with a `reason` can arrive in a tab that was never
+  connected, because the tab was already `disconnected` when the reason became
+  known. `statusChanged` fires only when the status changes.
+- Requests that were waiting on a dropped pairing reject with
+  `SessionNotRestorableError` (`code` `session_not_restorable`). In a tab that
+  does not own the pairing, `request()`, `getConnectionURI()`, `newConnection()`
+  and `disconnect()` reject with `SessionOwnedByAnotherTabError` (`code`
+  `owned_by_another_tab`) before they touch the relay or storage.
+- `RelayJoinRefusedError`, with `code` set to `dapp_key_required` or
+  `dapp_key_mismatch`, is what `SocketClient.joinChannel()` rejects with when
+  the relay refuses a dApp join on the key binding. The relay answers with text
+  only, so the SDK recognises the two messages in one place.
+- `SocketClient.setChannelPublicKey(channelId, key)` and
+  `getChannelPublicKey(channelId)`. `setPublicKey()` keeps working and applies
+  to a channel that has no key of its own.
+- `test-e2e-restore.mjs` (`npm run test:e2e:restore`) builds new SDK instances
+  from shared storage and per-tab Web Locks against a real relay build, and
+  refuses to run against a relay that does not enforce the key binding.
+- The example dApp shows a plain line for each reason. For
+  `session_not_restorable` it also shows the wallet picker, so the user can pair
+  again without a page reload.
+
+### Compatibility
+
+- The provider events and call results of `newConnection()` while connected,
+  of `disconnect()` followed by `getConnectionURI()`, and of an app that calls
+  `getConnectionURI()` from its `disconnect` handler during its own
+  `newConnection()` are the same as in 5.2.1. The order of `statusChanged`,
+  `accountsChanged`, `disconnect` (plain, without a reason) and `connect` is
+  unchanged, `getConnectionURI()` inside the handler rejects with "Connection
+  lifecycle transition is already in progress" as before, the outer call
+  resolves, and `qrl_requestAccounts` reaches the wallet after the new pairing.
+  An app that reacts to that plain `disconnect` by starting a pairing, and
+  clears its own state when that second call fails, can strand its page without
+  an account request on 5.2.1 and on this version alike. The example did this
+  and is fixed (see Fixed). Such an app should ignore `disconnect` events while
+  its own `getConnectionURI()`, `newConnection()` or `disconnect()` call runs.
+
+- `getConnectionURI()` in a tab without ownership used to throw "This QRL
+  Connect session is active in another browser tab". It now throws
+  `SessionOwnedByAnotherTabError` ("This site is paired in another tab.").
+- `request()` in that situation, and after a dropped pairing, used to reject
+  with "Not connected to QRL Wallet". It now rejects with
+  `SessionOwnedByAnotherTabError` or `SessionNotRestorableError`.
+- Sessions stored by earlier versions are dropped on the first load when the
+  relay still holds a key for their channel.
+
+No protocol, message format or parity vector changes.
+
 ## [5.2.1] - 2026-11-18
 
 ### Fixed

@@ -53,3 +53,24 @@ export function makeTypedDemoPayload(account, chainId, now = Date.now()) {
     },
   };
 }
+
+/**
+ * What the example does with a provider `disconnect` event. Pure so the order
+ * of the checks can be tested.
+ *
+ * An event that arrives while the example's own getConnectionURI,
+ * newConnection or disconnect call is running is that call's own doing and is
+ * ignored. A reason that arrives when the provider is no longer disconnected
+ * belongs to a connection that was already replaced.
+ */
+export function planDisconnect({ reason, relayActive, status, ownCallInFlight, hasStoredSession }) {
+  if (ownCallInFlight) return 'own-call';
+  if (reason === 'session_not_restorable' || reason === 'owned_by_another_tab') {
+    if (status !== 'disconnected') return 'ignore';
+    if (!relayActive) return 'status-only';
+    return reason === 'owned_by_another_tab' ? 'show-owned-elsewhere' : 'show-not-restorable';
+  }
+  if (!relayActive) return 'status-only';
+  if (reason === 'wallet_away' || hasStoredSession) return 'show-offline-hint';
+  return 'regenerate';
+}

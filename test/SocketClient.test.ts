@@ -19,6 +19,7 @@ import {
   MAX_JOIN_BUFFERED_MESSAGES,
   MESSAGE_ACK_TIMEOUT_MS,
   PENDING_JOIN_TIMEOUT_MS,
+  RelayJoinRefusedError,
   SocketClient,
 } from '../src/SocketClient.js';
 
@@ -202,6 +203,118 @@ describe('SocketClient', () => {
         { channelId: 'test-channel', clientType: 'dapp' },
         expect.any(Function)
       );
+    });
+
+    it('presents the key of the channel being joined, and never another channel key', async () => {
+      const keyA = btoa(String.fromCharCode(...new Uint8Array(1184).fill(1)));
+      const keyB = btoa(String.fromCharCode(...new Uint8Array(1184).fill(2)));
+      client.setChannelPublicKey('chan-a', keyA);
+      client.setChannelPublicKey('chan-b', keyB);
+      client.connect();
+      mockSocket.connected = true;
+      mockSocket.emit.mockImplementation(
+        (event: string, _payload: unknown, callback?: (response: unknown) => void) => {
+          if (event === 'join_channel' && callback) callback({ success: true });
+        }
+      );
+
+      await client.joinChannel('chan-a');
+      await client.joinChannel('chan-b');
+      await client.joinChannel('chan-c');
+
+      const joins = mockSocket.emit.mock.calls
+        .filter((call) => call[0] === 'join_channel')
+        .map((call) => call[1]);
+      expect(joins).toEqual([
+        { channelId: 'chan-a', clientType: 'dapp', publicKey: keyA },
+        { channelId: 'chan-b', clientType: 'dapp', publicKey: keyB },
+        { channelId: 'chan-c', clientType: 'dapp' },
+      ]);
+      expect(client.getChannelPublicKey('chan-a')).toBe(keyA);
+      expect(client.getChannelPublicKey('chan-c')).toBeNull();
+    });
+
+    it('rejoins after a socket reconnect with the key of the channel it holds', async () => {
+      const key = btoa(String.fromCharCode(...new Uint8Array(1184).fill(3)));
+      client.setChannelPublicKey('chan-r', key);
+      client.connect();
+      mockSocket.connected = true;
+      mockSocket.emit.mockImplementation(
+        (event: string, _payload: unknown, callback?: (response: unknown) => void) => {
+          if (event === 'join_channel' && callback) callback({ success: true });
+        }
+      );
+      await client.joinChannel('chan-r');
+      mockSocket.emit.mockClear();
+
+      const connectHandler = mockSocket.on.mock.calls.find((c: unknown[]) => c[0] === 'connect')?.[1];
+      connectHandler?.();
+
+      expect(mockSocket.emit).toHaveBeenCalledWith(
+        'join_channel',
+        { channelId: 'chan-r', clientType: 'dapp', publicKey: key },
+        expect.any(Function)
+      );
+    });
+
+    it('keeps setPublicKey() as the key for a channel with none of its own', async () => {
+      const key = btoa(String.fromCharCode(...new Uint8Array(1184).fill(4)));
+      client.setPublicKey(key);
+      client.connect();
+      mockSocket.connected = true;
+      mockSocket.emit.mockImplementation(
+        (event: string, _payload: unknown, callback?: (response: unknown) => void) => {
+          if (event === 'join_channel' && callback) callback({ success: true });
+        }
+      );
+
+      await client.joinChannel('any-channel');
+
+      expect(mockSocket.emit).toHaveBeenCalledWith(
+        'join_channel',
+        { channelId: 'any-channel', clientType: 'dapp', publicKey: key },
+        expect.any(Function)
+      );
+    });
+
+    it('raises a coded error when the relay refuses a join on the dApp key binding', async () => {
+      const cases: [string, string][] = [
+        ['dApp public key required for this channel', 'dapp_key_required'],
+        ['Channel is already bound to a different dApp public key', 'dapp_key_mismatch'],
+      ];
+      for (const [relayText, code] of cases) {
+        client.connect();
+        mockSocket.connected = true;
+        mockSocket.emit.mockImplementation(
+          (event: string, _payload: unknown, callback?: (response: unknown) => void) => {
+            if (event === 'join_channel' && callback) {
+              callback({ success: false, error: relayText });
+            }
+          }
+        );
+
+        const failure: unknown = await client.joinChannel('chan').catch((err: unknown) => err);
+
+        expect(failure).toBeInstanceOf(RelayJoinRefusedError);
+        expect(failure).toMatchObject({ code, message: relayText });
+      }
+    });
+
+    it('leaves every other join failure a plain error', async () => {
+      client.connect();
+      mockSocket.connected = true;
+      mockSocket.emit.mockImplementation(
+        (event: string, _payload: unknown, callback?: (response: unknown) => void) => {
+          if (event === 'join_channel' && callback) {
+            callback({ success: false, error: 'A dapp participant is already connected' });
+          }
+        }
+      );
+
+      const failure: unknown = await client.joinChannel('chan').catch((err: unknown) => err);
+
+      expect(failure).not.toBeInstanceOf(RelayJoinRefusedError);
+      expect(failure).toBeInstanceOf(Error);
     });
 
     it('should return buffered messages from join', async () => {

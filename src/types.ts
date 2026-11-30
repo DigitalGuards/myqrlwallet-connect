@@ -31,6 +31,13 @@ export interface DAppSession {
   version: 5;
   channelId: string;
   keyExchange: PersistedSession;
+  /**
+   * Base64 ML-KEM-768 public key the dApp registered with the relay for this
+   * channel. It is public data the relay already holds, and the relay requires
+   * every dApp join on the channel to present it. Absent in records written
+   * before 5.2.2.
+   */
+  dappPublicKey?: string;
   dappMetadata: DAppMetadata;
   connectedAccounts: string[];
   chainId: string;
@@ -107,9 +114,57 @@ export interface LateResponse {
 }
 
 /** EIP-1193 provider events */
+/**
+ * Stable machine-readable reason attached to a `disconnect` event when the
+ * cause is known. Match on this value. The message text is for display only.
+ *
+ * - `session_not_restorable`: the stored pairing cannot be rejoined (the relay
+ *   refused the stored channel). The SDK dropped it locally; call
+ *   `getConnectionURI()` or `newConnection()` to pair again.
+ * - `wallet_away`: the stored pairing is intact and was kept. The wallet did not
+ *   rejoin within the probe window, or the relay could not be reached. Any
+ *   request, or `resume`, can continue it.
+ * - `owned_by_another_tab`: another tab of this site owns the stored pairing.
+ *   This tab did not touch it and cannot use it.
+ *
+ * No `reason` means the disconnect has no more specific cause (an explicit
+ * `disconnect()`, a wallet TERMINATE, a failed pairing attempt).
+ */
+export type DisconnectReason = 'session_not_restorable' | 'wallet_away' | 'owned_by_another_tab';
+
+/** Shown to the user when the stored pairing was dropped. */
+export const SESSION_NOT_RESTORABLE_MESSAGE =
+  'This pairing can no longer be restored. Connect again.';
+
+/**
+ * Thrown by `getConnectionURI()`, `newConnection()`, `disconnect()` and
+ * `request()` in a tab that does not own the stored pairing. Match on `code`.
+ */
+export class SessionOwnedByAnotherTabError extends Error {
+  readonly code = 'owned_by_another_tab' satisfies DisconnectReason;
+
+  constructor() {
+    super('This site is paired in another tab.');
+    this.name = 'SessionOwnedByAnotherTabError';
+  }
+}
+
+/**
+ * Rejects the requests that were waiting on a pairing the SDK just dropped
+ * (see `DisconnectReason`). Match on `code`.
+ */
+export class SessionNotRestorableError extends Error {
+  readonly code = 'session_not_restorable' satisfies DisconnectReason;
+
+  constructor() {
+    super(SESSION_NOT_RESTORABLE_MESSAGE);
+    this.name = 'SessionNotRestorableError';
+  }
+}
+
 export interface ProviderEvents {
   connect: (info: { chainId: string }) => void;
-  disconnect: (error: { code: number; message: string }) => void;
+  disconnect: (error: { code: number; message: string; reason?: DisconnectReason }) => void;
   chainChanged: (chainId: string) => void;
   accountsChanged: (accounts: string[]) => void;
   message: (message: { type: string; data: unknown }) => void;
