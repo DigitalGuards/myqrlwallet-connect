@@ -194,11 +194,18 @@ function deliveryStampOf(data: RelayMessage): DeliveryStamp | null {
   return { epoch, number };
 }
 
-/** Receiver state of the current channel (RFC-0002 rules C1 to C9). */
+/**
+ * Receiver state of the current channel (RFC-0002 rules C1 to C9). `last` is the
+ * in-memory mark the filter (C4) uses. `durable` is the highest number whose
+ * handling is complete, which for a ciphertext means its checkpoint write has
+ * returned. Only `durable` goes on the wire (join claim and confirmations): the
+ * relay treats a same-epoch claim as a confirmation.
+ */
 interface DeliveryState {
   channelId: string;
   epoch: string | null;
   last: number;
+  durable: number;
 }
 
 type OpenOutcome =
@@ -915,6 +922,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       channelId: latest.channelId,
       epoch: latest.delivery?.epoch ?? null,
       last: latest.delivery?.last ?? 0,
+      durable: latest.delivery?.last ?? 0,
     };
     const restoreGeneration = this.sessionGeneration;
     const restoreChannelId = this.channelId;
@@ -1599,7 +1607,8 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   private enqueueRelayMessage(
     data: unknown,
     context: SessionWorkContext,
-    settleConnection = true
+    settleConnection = true,
+    presence = true
   ): void {
     // Single validation funnel for both live socket messages and relay-buffered
     // backlog: nothing past this point handles an unshaped envelope.
@@ -1615,7 +1624,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     // malformed JSON) does not leave the queue in a rejected state and
     // silently starve every subsequent message on the channel.
     this.messageQueue = this.messageQueue
-      .then(() => this.handleRelayMessage(data, context))
+      .then(() => this.handleRelayMessage(data, context, presence))
       .then(() => {
         if (
           settleConnection &&
@@ -1638,7 +1647,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
    */
   private deliveryClaimFor(channelId: string): { epoch: string | null; last: number } {
     if (this.delivery?.channelId === channelId) {
-      return { epoch: this.delivery.epoch, last: this.delivery.last };
+      return { epoch: this.delivery.epoch, last: this.delivery.durable };
     }
     const stored = this.pendingRestore;
     if (stored?.channelId === channelId && stored.delivery) {
@@ -1657,23 +1666,62 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     channelId: string,
     redelivery: RedeliveryAck | null,
     messages: unknown[]
-  ): boolean {
+  ): boolean | 'invalid' {
     if (this.socketClient !== socketClient || this.channelId !== channelId) return false;
     const context = this.captureSessionWorkContext();
     if (context?.socketClient !== socketClient || context.channelId !== channelId) return false;
     // A retirement ends the session itself; it neither applies nor confirms.
     if (this.retirementsRunning > 0) return false;
     if (!redelivery) {
-      this.delivery = { channelId, epoch: null, last: 0 };
+      this.delivery = { channelId, epoch: null, last: 0, durable: 0 };
       return false;
     }
+    // Nothing of a list that fails validation is queued, applied or confirmed.
+    if (!this.isValidJoinList(messages, channelId, redelivery)) {
+      warn('ConnectionManager', 'Dropping an invalid redelivery list');
+      return 'invalid';
+    }
     const current: DeliveryState =
-      this.delivery?.channelId === channelId ? this.delivery : { channelId, epoch: null, last: 0 };
+      this.delivery?.channelId === channelId
+        ? this.delivery
+        : { channelId, epoch: null, last: 0, durable: 0 };
     this.delivery =
       current.epoch === redelivery.epoch
-        ? { channelId, epoch: current.epoch, last: Math.max(current.last, redelivery.through) }
-        : { channelId, epoch: redelivery.epoch, last: redelivery.through };
-    for (const message of messages) this.enqueueRelayMessage(message, context, false);
+        ? {
+            channelId,
+            epoch: current.epoch,
+            last: Math.max(current.last, redelivery.through),
+            durable: Math.max(current.durable, redelivery.through),
+          }
+        : {
+            channelId,
+            epoch: redelivery.epoch,
+            last: redelivery.through,
+            durable: redelivery.through,
+          };
+    // Listed frames are old by definition: they say nothing about the wallet
+    // being here now, so they carry no presence effect.
+    for (const message of messages) this.enqueueRelayMessage(message, context, false, false);
+    return true;
+  }
+
+  /**
+   * Every listed entry is a wallet envelope of this channel, numbered in the
+   * acknowledged epoch, strictly ascending, above `through`.
+   */
+  private isValidJoinList(
+    messages: unknown[],
+    channelId: string,
+    redelivery: RedeliveryAck
+  ): boolean {
+    let previous = redelivery.through;
+    for (const message of messages) {
+      if (!isRelayMessage(message)) return false;
+      if (message.id !== channelId || message.clientType !== 'wallet') return false;
+      const stamp = deliveryStampOf(message);
+      if (stamp?.epoch !== redelivery.epoch || stamp.number <= previous) return false;
+      previous = stamp.number;
+    }
     return true;
   }
 
@@ -1693,18 +1741,35 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     return true;
   }
 
+  /**
+   * The handling of `stamp` is complete (for a ciphertext: its checkpoint write
+   * has returned), so a claim or a confirmation may cover it.
+   */
+  private settleDurable(context: SessionWorkContext, stamp: DeliveryStamp): void {
+    const state = this.delivery;
+    if (
+      !state ||
+      !this.isSessionWorkCurrent(context) ||
+      state.channelId !== context.channelId ||
+      state.epoch !== stamp.epoch
+    ) {
+      return;
+    }
+    state.durable = Math.max(state.durable, Math.min(stamp.number, state.last));
+  }
+
   /** C8: confirm what was processed. Outside the encrypted channel: no send number. */
   private confirmDelivered(context: SessionWorkContext): void {
     const state = this.delivery;
     if (
       state?.epoch == null ||
-      state.last < 1 ||
+      state.durable < 1 ||
       state.channelId !== context.channelId ||
       !this.isSessionWorkCurrent(context)
     ) {
       return;
     }
-    context.socketClient.confirmDelivery(context.channelId, state.epoch, state.last);
+    context.socketClient.confirmDelivery(context.channelId, state.epoch, state.durable);
   }
 
   /** Run a task after every earlier persistence task and before every later one. */
@@ -1717,7 +1782,11 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     return run;
   }
 
-  private async handleRelayMessage(data: RelayMessage, context: SessionWorkContext): Promise<void> {
+  private async handleRelayMessage(
+    data: RelayMessage,
+    context: SessionWorkContext,
+    presence: boolean
+  ): Promise<void> {
     if (!this.isSessionWorkCurrent(context)) return;
     // C4: a number the receiver already accounts for is dropped first, before
     // any presence effect and before any open, so a repeat costs no failure.
@@ -1731,21 +1800,29 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     ) {
       return;
     }
-    const confirmable = await this.handleRelayMessageBody(data, context, stamp);
+    const confirmable = await this.handleRelayMessageBody(data, context, stamp, presence);
     if (!confirmable || !stamp || !this.isSessionWorkCurrent(context)) return;
     // C6 and C8 for every envelope that did not open a ciphertext: handshake
     // messages, a ciphertext ignored before the handshake, a failed open.
-    if (this.markDelivered(context, stamp)) this.confirmDelivered(context);
+    if (this.markDelivered(context, stamp)) {
+      this.settleDurable(context, stamp);
+      this.confirmDelivered(context);
+    }
   }
 
   /** Returns false when the envelope must not be confirmed (a failed checkpoint). */
   private async handleRelayMessageBody(
     data: RelayMessage,
     context: SessionWorkContext,
-    stamp: DeliveryStamp | null
+    stamp: DeliveryStamp | null,
+    presence: boolean
   ): Promise<boolean> {
-    this.walletPresent = true;
-    this.clearReconnectProbe();
+    // A live frame shows the wallet is here now. A frame from a join list is
+    // old by definition and shows nothing.
+    if (presence) {
+      this.walletPresent = true;
+      this.clearReconnectProbe();
+    }
     const message = data.message;
 
     if (isRecord(message)) {
@@ -1799,6 +1876,9 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         // A failed open still consumes the number (C6): one bad frame that the
         // relay redelivers at two joins must not end the session.
         const moved = stamp ? this.markDelivered(context, stamp) : false;
+        // The frame is consumed: its copy, listed again whenever the confirmation
+        // could not be sent, is filtered here and cannot add to the failure count.
+        if (stamp && moved) this.settleDurable(context, stamp);
         return { kind: 'open-failed', error, moved };
       }
       const moved = stamp ? this.markDelivered(context, stamp) : false;
@@ -1810,6 +1890,8 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       } catch (error) {
         return { kind: 'persist-failed', error };
       }
+      // The write has returned: from here a claim or a confirmation may cover it.
+      if (stamp && moved) this.settleDurable(context, stamp);
       return { kind: 'ok', decrypted, skipped, moved };
     });
 

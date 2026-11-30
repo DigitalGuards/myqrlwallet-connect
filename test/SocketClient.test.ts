@@ -865,6 +865,71 @@ describe('SocketClient', () => {
       expect(client.confirmDelivery('chan', EPOCH, 6)).toBe(false);
     });
 
+    it('drops a numbered message before the join answer was applied and passes unnumbered ones', async () => {
+      client.connect();
+      const received: unknown[] = [];
+      client.on('message', (data) => received.push(data));
+      const handler = mockSocket.on.mock.calls.find((c) => c[0] === 'message')?.[1];
+      assert(handler);
+      mockSocket.connected = true;
+      joinWith({ success: true, redelivery: { v: 1, epoch: EPOCH, through: 0 } });
+      hooks();
+
+      handler({ id: 'chan', deliveryEpoch: EPOCH, deliveryNumber: 1, message: 'early' });
+      handler({ id: 'chan', message: 'plain' });
+      await client.joinChannel('chan');
+      handler({ id: 'chan', deliveryEpoch: EPOCH, deliveryNumber: 2, message: 'after' });
+      handler({ id: 'other', deliveryEpoch: EPOCH, deliveryNumber: 3, message: 'other channel' });
+
+      expect(received).toEqual([
+        { id: 'chan', message: 'plain' },
+        { id: 'chan', deliveryEpoch: EPOCH, deliveryNumber: 2, message: 'after' },
+      ]);
+    });
+
+    it('does not apply a join answer that arrives after the join timed out', async () => {
+      vi.useFakeTimers();
+      try {
+        client.connect();
+        const received: unknown[] = [];
+        client.on('message', (data) => received.push(data));
+        const handler = mockSocket.on.mock.calls.find((c) => c[0] === 'message')?.[1];
+        assert(handler);
+        mockSocket.connected = true;
+        let lateAck: ((response: unknown) => void) | undefined;
+        mockSocket.emit.mockImplementation(
+          (event: string, _payload: unknown, callback?: (response: unknown) => void) => {
+            if (event === 'join_channel') lateAck = callback;
+          }
+        );
+        const { onJoinAck } = hooks();
+
+        const joined = client.joinChannel('chan').catch((err: unknown) => err);
+        await vi.advanceTimersByTimeAsync(PENDING_JOIN_TIMEOUT_MS + 10);
+        expect(await joined).toBeInstanceOf(Error);
+        lateAck?.({ success: true, redelivery: { v: 1, epoch: EPOCH, through: 0 } });
+        handler({ id: 'chan', deliveryEpoch: EPOCH, deliveryNumber: 1, message: 'live' });
+
+        expect(onJoinAck).not.toHaveBeenCalled();
+        expect(received).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('fails the join when the owner reports an invalid list', async () => {
+      client.connect();
+      mockSocket.connected = true;
+      joinWith({ success: true, redelivery: { v: 1, epoch: EPOCH, through: 0 } });
+      client.setDeliveryHooks({
+        claim: () => ({ epoch: null, last: 0 }),
+        onJoinAck: () => 'invalid',
+      });
+
+      await expect(client.joinChannel('chan')).rejects.toThrow('invalid redelivery list');
+      expect(client.confirmDelivery('chan', EPOCH, 1)).toBe(false);
+    });
+
     it('does not confirm after a join that carried no redelivery', async () => {
       client.connect();
       mockSocket.connected = true;

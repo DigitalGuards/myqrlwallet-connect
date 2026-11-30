@@ -787,6 +787,144 @@ describe('ConnectionManager desync teardown', () => {
       expect(seen).toEqual(['listed-1', 'listed-2', 'live-3']);
     });
 
+    it('claims and confirms only what its checkpoint write has returned', async () => {
+      const writes: string[] = [];
+      stubStorage(writes);
+      const { cm, socket, kex } = await pairedManager();
+      let finishExport: () => void = () => undefined;
+      kex.exportPersisted.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finishExport = () => {
+              resolve({ ...PERSISTED_KEX });
+            };
+          })
+      );
+      kex.decryptMessage.mockResolvedValue(response('req-1'));
+      ack(socket, cm, 4);
+
+      socket.emit('message', numbered(cm, 5));
+      await vi.waitFor(() => {
+        expect(kex.exportPersisted).toHaveBeenCalled();
+      });
+
+      // The checkpoint is still awaiting: a rejoin now claims the previous number.
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: EPOCH, last: 4 });
+      expect(socket.confirmDelivery).not.toHaveBeenCalled();
+      // The filter already counts the frame, so a repeat is dropped.
+      socket.emit('message', numbered(cm, 5));
+
+      finishExport();
+      await vi.waitFor(() => {
+        expect(socket.confirmDelivery).toHaveBeenCalledExactlyOnceWith(cm.getChannelId(), EPOCH, 5);
+      });
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: EPOCH, last: 5 });
+      expect(kex.decryptMessage).toHaveBeenCalledOnce();
+      expect(writes.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('does not claim a frame whose checkpoint failed', async () => {
+      stubStorage([]);
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockResolvedValue(response('req-1'));
+      kex.exportPersisted.mockRejectedValue(new Error('export failed'));
+      const terminated = vi.fn();
+      cm.on('session_terminated', terminated);
+      ack(socket, cm, 4);
+
+      socket.emit('message', numbered(cm, 5));
+      await vi.waitFor(() => {
+        expect(terminated).toHaveBeenCalledOnce();
+      });
+
+      expect(socket.hooks?.claim(cm.getChannelId()).last).not.toBe(5);
+      expect(socket.confirmDelivery).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a number at or below through', [{ n: 3 }]],
+      ['numbers out of order', [{ n: 6 }, { n: 5 }]],
+      ['a repeated number', [{ n: 5 }, { n: 5 }]],
+      ['another epoch', [{ n: 5, epoch: 'other-epoch' }]],
+      ['another channel', [{ n: 5, id: 'another-channel' }]],
+      ['the dApp role', [{ n: 5, clientType: 'dapp' }]],
+      ['an entry without numbering', [{ n: 5 }, { n: 0 }]],
+    ])('rejects a join list with %s as a whole', async (_name, entries) => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockResolvedValue(response('req-1'));
+      ack(socket, cm, 3);
+
+      const list = entries.map((entry) => {
+        const base = numbered(cm, entry.n, entry.epoch ?? EPOCH);
+        const withRole = {
+          ...base,
+          ...('clientType' in entry ? { clientType: entry.clientType } : {}),
+          ...('id' in entry ? { id: entry.id } : {}),
+        };
+        if (entry.n === 0) {
+          const { deliveryEpoch: _e, deliveryNumber: _n, ...plain } = withRole;
+          return plain;
+        }
+        return withRole;
+      });
+      const taken = socket.hooks?.onJoinAck(cm.getChannelId(), { epoch: EPOCH, through: 3 }, list);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(taken).toBe('invalid');
+      expect(kex.decryptMessage).not.toHaveBeenCalled();
+      expect(socket.confirmDelivery).not.toHaveBeenCalled();
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: EPOCH, last: 3 });
+    });
+
+    it('gives a frame from a join list no presence effect and a live frame its usual one', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockResolvedValue(response('req-1'));
+      expect(cm.isWalletPresent()).toBe(false);
+
+      socket.hooks?.onJoinAck(cm.getChannelId(), { epoch: EPOCH, through: 0 }, [numbered(cm, 1)]);
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledOnce();
+      });
+      expect(cm.isWalletPresent()).toBe(false);
+
+      socket.emit('message', numbered(cm, 2));
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledTimes(2);
+      });
+      expect(cm.isWalletPresent()).toBe(true);
+    });
+
+    it('filters the listed copy of a frame whose open failed, so a stale failure cannot end the session', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      const terminated = vi.fn();
+      cm.on('session_terminated', terminated);
+      kex.decryptMessage
+        .mockRejectedValueOnce(new Error('AEAD tag failed'))
+        .mockResolvedValueOnce(response('req-2'))
+        .mockRejectedValueOnce(new Error('AEAD tag failed'));
+      // The confirmation of the failed frame could not be sent.
+      socket.confirmDelivery.mockReturnValue(false);
+      ack(socket, cm, 0);
+
+      socket.emit('message', numbered(cm, 1));
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledOnce();
+      });
+      // A rejoin lists the frame again, plus the next one.
+      socket.hooks?.onJoinAck(cm.getChannelId(), { epoch: EPOCH, through: 0 }, [
+        numbered(cm, 1),
+        numbered(cm, 2),
+      ]);
+      socket.emit('message', numbered(cm, 3));
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledTimes(3);
+      });
+
+      // The copy cost no open; two failures never came in a row.
+      expect(terminated).not.toHaveBeenCalled();
+      expect(cm.isPaired()).toBe(true);
+    });
+
     it('restores the stored delivery state and claims it before the first join', async () => {
       const values = installBrowserStorage();
       const record: unknown = JSON.parse(storedSession());

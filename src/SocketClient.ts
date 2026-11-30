@@ -92,11 +92,17 @@ export interface DeliveryClaim {
  * `claim` is called for every join, including the automatic rejoin. `onJoinAck`
  * runs synchronously inside the acknowledgement callback, before any `message`
  * event that follows it, and returns true when it queued the listed messages
- * itself (then `bufferedMessages` of the join result is empty).
+ * itself (then `bufferedMessages` of the join result is empty). It returns
+ * 'invalid' when the list failed validation: nothing of it was queued and the
+ * join fails.
  */
 export interface DeliveryHooks {
   claim: (channelId: string) => DeliveryClaim;
-  onJoinAck: (channelId: string, redelivery: RedeliveryAck | null, messages: unknown[]) => boolean;
+  onJoinAck: (
+    channelId: string,
+    redelivery: RedeliveryAck | null,
+    messages: unknown[]
+  ) => boolean | 'invalid';
 }
 
 const DELIVERY_EPOCH_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -184,6 +190,10 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
   // the relay already holds as confirmed, so a confirmation is sent only when
   // it moves that number.
   private redeliveryActive = false;
+  // The channel whose join answer was applied on the current transport. A
+  // numbered frame is dropped before the queue while this is not its channel:
+  // the relay keeps it and lists it at the next join.
+  private joinAppliedFor: string | null = null;
   private confirmedEpoch: string | null = null;
   private confirmedThrough = 0;
   private pendingSends = new Set<PendingSend>();
@@ -280,6 +290,8 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
 
     this.socket.on('connect', () => {
       log('Socket', 'Connected to relay');
+      this.joinAppliedFor = null;
+      this.redeliveryActive = false;
       this.emit('connected');
 
       // Re-join channel on reconnect
@@ -321,10 +333,22 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
         new Error(`Socket disconnected before relay acknowledgement: ${reason}`)
       );
       this.redeliveryActive = false;
+      this.joinAppliedFor = null;
       this.emit('disconnected', reason);
     });
 
     this.socket.on('message', (data: unknown) => {
+      // A numbered frame before the join answer was applied (a late or ignored
+      // answer, whose list was dropped) would be opened out of order and marked,
+      // and the next claim would release the dropped list. The relay keeps it.
+      if (
+        isRecord(data) &&
+        (data.deliveryEpoch !== undefined || data.deliveryNumber !== undefined) &&
+        data.id !== this.joinAppliedFor
+      ) {
+        warn('Socket', 'Dropping a numbered message received before the join answer was applied');
+        return;
+      }
       log('Socket', 'Relay message received');
       this.emit('message', data);
     });
@@ -559,15 +583,24 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
           let consumed = false;
           if (hooks && response.terminated !== true) {
             try {
-              consumed = hooks.onJoinAck(
+              const taken = hooks.onJoinAck(
                 channelId,
                 active && redelivery ? redelivery : null,
                 messages
               );
+              if (taken === 'invalid') {
+                this.redeliveryActive = false;
+                this.joinAppliedFor = null;
+                abandonJoin();
+                finish({ error: new Error('Relay returned an invalid redelivery list') });
+                return;
+              }
+              consumed = taken;
             } catch (hookError) {
               logError('Socket', 'Delivery hook failed:', hookError);
             }
           }
+          this.joinAppliedFor = channelId;
           finish({
             result: {
               bufferedMessages: consumed ? [] : messages,
@@ -727,6 +760,7 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
    * Disconnect from the relay.
    */
   disconnect(): void {
+    this.joinAppliedFor = null;
     if (this.pendingJoin) {
       clearTimeout(this.pendingJoin.watchdog);
       this.pendingJoin.reject(new Error('Socket disconnected before join completed'));

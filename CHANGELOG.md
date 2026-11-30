@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reloaded page gets a `late_response`, with no second prompt and no `message_gap`.
   Nothing for an integrator to call. An old relay, or one with the switch off,
   behaves as in 5.4.0.
+- A join claim and every confirmation cover only frames whose checkpoint write has
+  returned. A numbered frame that arrives before the join answer was applied on the
+  current transport is dropped before the queue (the relay keeps it). A join list is
+  validated as a whole before any of it is queued. Frames from a join list carry no
+  presence effect. A failed open consumes its number, so its listed copy cannot add
+  to the two-failure count.
 - The stored session carries an optional `delivery: { epoch, last }` field in the
   same write as the receive counter. The record stays version 5. Older records and
   invalid values read as no state.

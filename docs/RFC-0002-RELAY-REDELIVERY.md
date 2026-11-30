@@ -52,6 +52,17 @@ The library implements them in `SocketClient` (join payload, acknowledgement,
   and the listed messages are queued there, before any `message` event that
   follows the acknowledgement. In Node and in browsers a packet parsed in the same
   tick as the acknowledgement can otherwise overtake the list.
+- **C3a.** A list is validated as a whole before any of it is queued: every entry
+  is a wallet envelope of this channel, numbered in the acknowledged epoch,
+  strictly ascending and above `through`. A list that fails validation fails the
+  join, and nothing of it is handled or confirmed. Frames from a list are old by
+  definition and carry no presence effect (the wallet is not known to be here
+  because of them).
+- **C3b.** While no join answer has been applied on the current transport (it
+  arrived after the join timed out, or its list was dropped), numbered `message`
+  events are dropped before the queue, unmarked and unconfirmed. The relay keeps
+  them and lists them at the next join. Frames without the fields are handled as
+  before.
 - **C4.** The first step of the queued handler: an envelope with both fields, the
   current epoch and a number at or below `last` is dropped. No presence effect, no
   open, no failure count. A repeated delivery costs nothing.
@@ -60,14 +71,21 @@ The library implements them in `SocketClient` (join payload, acknowledgement,
 - **C6.** `last` moves to the number of a numbered envelope of the current epoch.
   For a successful open it moves together with the receive counter. For a failed
   open (counted as before), a handshake message or a ciphertext ignored before the
-  handshake it moves when the handling ends. A failed open consumes its number, so
-  one bad frame that the relay redelivers at two joins cannot end a session.
+  handshake it moves when the handling ends. A failed open consumes its number (mark
+  and durable number), so a copy of that frame that the relay lists again, because
+  the confirmation could not be sent, is filtered and cannot add to the failure
+  count.
 - **C7.** One snapshot. The open, the move of `last` and the storage write run as
   one task on the persistence queue. No stored record holds an advanced receive
   counter without the matching `last`, or the reverse. The send number is still
   stored before every encrypted send.
 - **C8.** The confirmation is sent only after that write has returned, and never
-  after a failed checkpoint. Confirmations are coalesced: one is sent only when it
+  after a failed checkpoint. The receiver keeps two numbers: the in-memory mark
+  that the filter (C4) uses, and a durable number that advances only when the
+  handling is complete, which for a ciphertext means after its write returned. Only
+  the durable number goes on the wire, in the join claim and in confirmations,
+  because the relay treats a same-epoch claim as a confirmation. A rejoin while a
+  checkpoint is awaiting therefore claims the previous number. Confirmations are coalesced: one is sent only when it
   moves what the relay already holds.
 - **C9.** The stored session carries an optional `delivery: { epoch, last }` in the
   same write as the counters. The record version is unchanged. A missing or
