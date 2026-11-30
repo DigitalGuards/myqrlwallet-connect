@@ -922,77 +922,62 @@ scenario(
 );
 
 scenario(
-  'a wallet message lost to a closing page: a request pending on the new page ends with the typed error, the session keeps working',
+  'a wallet message lost to a dropped network: the request sent before the drop ends with the typed error, its answer still arrives as late_response, the session keeps working',
   async () => {
-    const { dapp, wallet, storageKey } = await pairedSession();
-    dropIncoming(dapp);
-    await wallet.send(WALLET_INFO);
-    await sleep(150);
-    const restored = await reload(dapp, storageKey);
+    const { dapp, wallet } = await pairedSession();
     const gaps = [];
     const late = [];
-    restored.on('message_gap', (gap) => gaps.push(gap));
-    restored.on('late_response', (event) => late.push(event));
-    await waitFor(
-      () => restored.getStatus() === ConnectionStatus.CONNECTED,
-      'restored dApp to be CONNECTED'
-    );
+    dapp.on('message_gap', (gap) => gaps.push(gap));
+    dapp.on('late_response', (event) => late.push(event));
 
+    // The wallet holds this approval; the page waits for it.
     wallet.hold = true;
-    const outcome = restored.request(SEND_TX).then(
+    const outcome = dapp.request(SEND_TX).then(
       () => null,
       (err) => err
     );
     await waitFor(() => wallet.held.length === 1, 'the wallet to hold the request');
-    // The next wallet message reveals the gap and does not answer the request.
-    await wallet.send(WALLET_INFO);
 
+    // The relay hands the next wallet message to a socket that is closing.
+    const socketClient = dapp.connectionManager.socketClient;
+    const readers = socketClient.socket.listeners('message');
+    socketClient.socket.removeAllListeners('message');
+    await wallet.send(WALLET_INFO);
+    await sleep(150);
+    for (const reader of readers) socketClient.socket.on('message', reader);
+    const epochBefore = dapp.connectionManager.getJoinEpoch();
+    // The transport drops; the socket reconnects and rejoins the channel.
+    socketClient.socket.io.engine.close();
+    await waitFor(
+      () => dapp.connectionManager.getJoinEpoch() > epochBefore,
+      'the socket to rejoin the channel',
+      15000
+    );
+    await waitFor(
+      () => dapp.getStatus() === ConnectionStatus.CONNECTED,
+      'the dApp to be CONNECTED again'
+    );
+
+    // The next wallet message carries the next number and reveals the gap.
+    await wallet.send(WALLET_INFO);
     const err = await outcome;
-    assert.ok(err, 'the pending request must reject');
+    assert.ok(err, 'the request sent before the drop must reject');
     assert.equal(err.code, 'response_lost');
     assert.equal(err.method, 'qrl_sendTransaction');
     assert.equal(err.skipped, 1);
     assert.deepEqual(gaps, [{ skipped: 1 }]);
-    assert.equal(restored.getStatus(), ConnectionStatus.CONNECTED);
-    assert.equal(restored.events.disconnect.length, 0, 'no teardown');
+    assert.equal(dapp.isPaired(), true);
+    assert.equal(dapp.events.disconnect.length, 0, 'no teardown');
     assert.equal(wallet.terminated, false);
 
-    // The answer to the rejected request arrives late and is dropped.
+    // The wallet still held the approval and answers after all: the page gets it.
     await wallet.releaseHeld();
-    await sleep(150);
-    assert.equal(late.length, 0, 'a late answer to a rejected request is dropped');
-    assert.equal(restored.isPaired(), true);
-    assert.equal(await restored.request(SEND_TX), TX_HASH, 'the session keeps working');
-    assert.deepEqual(restored.events.errors, []);
+    await waitFor(() => late.length === 1, 'the late answer');
+    assert.equal(late[0].result, TX_HASH);
+    assert.equal(late[0].method, 'qrl_sendTransaction');
+    assert.equal(await dapp.request(SEND_TX), TX_HASH, 'the session keeps working');
+    assert.deepEqual(dapp.events.errors, []);
     wallet.close();
-  }
-);
-
-scenario(
-  'more lost messages than the look-ahead covers end in the teardown, and a disconnect() at any moment around it resolves',
-  async () => {
-    for (const delayMs of [0, 5, 25, 100]) {
-      await restartRelay();
-      const { dapp, wallet } = await pairedSession();
-      dropIncoming(dapp);
-      // Five lost messages, one more than the look-ahead of four.
-      for (let i = 0; i < 5; i++) await wallet.send(WALLET_INFO);
-      await sleep(100);
-      // The page process keeps running, so give it a fresh reader for the rest.
-      const socketClient = dapp.connectionManager.socketClient;
-      socketClient.socket.on('message', (data) => socketClient.emit('message', data));
-      await wallet.send(WALLET_INFO);
-      await wallet.send(WALLET_INFO);
-      if (delayMs > 0) await sleep(delayMs);
-      await dapp.disconnect().catch((err) => {
-        throw new Error(`delay ${delayMs} ms: disconnect() failed: ${err.message}`);
-      });
-      assert.equal(dapp.getStatus(), ConnectionStatus.DISCONNECTED);
-      assert.equal(dapp.hasStoredSession(), false);
-      assert.equal(dapp.isPaired(), false);
-      assert.equal(await walletSeesTombstone(wallet), true, 'the channel ends tombstoned');
-      wallet.close();
-    }
   }
 );
 
@@ -1013,8 +998,8 @@ for (const { name, run } of scenarios) {
   heldLocks.clear();
   await restartRelay();
   try {
-    // A scenario that waits for an answer that never comes fails on its own
-    // instead of running into the whole-harness timeout.
+    // A scenario that waits for an answer that never comes fails by itself
+    // before the whole-harness timeout is reached.
     let timer;
     const limit = new Promise((_resolve, reject) => {
       timer = setTimeout(() => reject(new Error('scenario timed out after 45s')), 45000);

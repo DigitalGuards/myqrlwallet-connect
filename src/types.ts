@@ -55,6 +55,8 @@ export interface PendingRequest {
   resolve: (result: unknown) => void;
   reject: (error: Error) => void;
   timestamp: number;
+  /** Completed channel joins when the request was sent. */
+  joinEpoch?: number;
 }
 
 /**

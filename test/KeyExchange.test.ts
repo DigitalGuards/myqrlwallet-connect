@@ -557,8 +557,10 @@ describe('KeyExchange v3', () => {
       expect(persisted?.recvSeq).toBe(4);
     });
 
-    it('keeps the wallet side strict', async () => {
+    it('keeps the wallet side strict while the dApp side looks ahead', async () => {
       await establish();
+      const [, w2] = await walletSends(2);
+      await expect(dapp.decryptMessage(w2 ?? '')).resolves.toBe('m2');
       const m1 = await dapp.encryptMessage('q1');
       const m2 = await dapp.encryptMessage('q2');
       const skipped = vi.fn();

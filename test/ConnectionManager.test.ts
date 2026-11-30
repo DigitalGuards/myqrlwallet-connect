@@ -428,50 +428,55 @@ describe('ConnectionManager desync teardown', () => {
       vi.stubGlobal('navigator', { locks: fakeLockManager() });
     }
 
-    it('announces a skipped number after the counter checkpoint and before the dispatch', async () => {
+    it('announces a skipped number after the counter checkpoint and before the dispatch, and only then', async () => {
       const order: string[] = [];
       stubStorageWithOrder(order);
       const { cm, socket, kex } = await pairedManager();
       kex.exportPersisted.mockResolvedValue({ ...PERSISTED_KEX });
-      kex.decryptMessage.mockImplementation((_ciphertext, onSkipped) => {
-        onSkipped?.(2);
-        return Promise.resolve(
-          JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id: 'req-7', result: '0x1' })
-        );
-      });
+      const response = (id: string): string =>
+        JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id, result: '0x1' });
+      kex.decryptMessage
+        .mockResolvedValueOnce(response('req-1'))
+        .mockImplementationOnce((_ciphertext, onSkipped) => {
+          onSkipped?.(2);
+          return Promise.resolve(response('req-7'));
+        });
       order.length = 0;
-      cm.on('message_gap', (gap) => order.push(`gap:${gap.skipped}:${String(gap.answeredId)}`));
-      cm.on('jsonrpc_response', (response) => order.push(`response:${String(response.id)}`));
+      cm.on('message_gap', (gap) =>
+        order.push(`gap:${gap.skipped}:${String(gap.answeredId)}:${gap.joinEpoch}`)
+      );
+      cm.on('jsonrpc_response', (r) => order.push(`response:${String(r.id)}`));
 
+      socket.emit('message', walletCiphertext(cm));
       socket.emit('message', walletCiphertext(cm));
 
       await vi.waitFor(() => {
         expect(order).toContain('response:req-7');
       });
-      expect(order).toEqual(['persist', 'gap:2:req-7', 'response:req-7']);
-      expect(kex.decryptMessage).toHaveBeenCalledOnce();
+      // No gap for the first message. For the second: the checkpoint, the
+      // announcement naming the answered request, then the dispatch.
+      expect(order).toEqual([
+        'persist',
+        'response:req-1',
+        'persist',
+        `gap:2:req-7:${cm.getJoinEpoch()}`,
+        'response:req-7',
+      ]);
     });
 
-    it('stays silent when no number was skipped', async () => {
+    it('counts completed joins and stamps the gap with the current count', async () => {
       const { cm, socket, kex } = await pairedManager();
-      kex.decryptMessage.mockResolvedValue(
-        JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id: 'req-1', result: '0x1' })
-      );
-      const gap = vi.fn();
-      const responded = vi.fn();
-      cm.on('message_gap', gap);
-      cm.on('jsonrpc_response', responded);
-
-      socket.emit('message', walletCiphertext(cm));
-
-      await vi.waitFor(() => {
-        expect(responded).toHaveBeenCalledOnce();
+      const first = cm.getJoinEpoch();
+      expect(first).toBeGreaterThanOrEqual(1);
+      socket.emit('reconnected', {
+        bufferedMessages: [],
+        channelPublicKey: null,
+        participants: ['wallet'],
+        terminated: false,
       });
-      expect(gap).not.toHaveBeenCalled();
-    });
-
-    it('names no answered request for a message that is not a response', async () => {
-      const { cm, socket, kex } = await pairedManager();
+      await vi.waitFor(() => {
+        expect(cm.getJoinEpoch()).toBe(first + 1);
+      });
       kex.decryptMessage.mockImplementation((_ciphertext, onSkipped) => {
         onSkipped?.(1);
         return Promise.resolve(
@@ -484,43 +489,84 @@ describe('ConnectionManager desync teardown', () => {
       socket.emit('message', walletCiphertext(cm));
 
       await vi.waitFor(() => {
-        expect(gap).toHaveBeenCalledOnce();
+        expect(gap).toHaveBeenCalledExactlyOnceWith({
+          skipped: 1,
+          answeredId: undefined,
+          joinEpoch: first + 1,
+        });
       });
-      expect(gap).toHaveBeenCalledWith({ skipped: 1, answeredId: undefined });
+    });
+
+    it('still dispatches a message when a gap listener throws, and announces an unparsable one', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage
+        .mockImplementationOnce((_ciphertext, onSkipped) => {
+          onSkipped?.(1);
+          return Promise.resolve(
+            JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id: 'req-1', result: '0x1' })
+          );
+        })
+        .mockImplementationOnce((_ciphertext, onSkipped) => {
+          onSkipped?.(1);
+          return Promise.resolve('not json');
+        });
+      const responded = vi.fn();
+      const gap = vi.fn(() => {
+        throw new Error('listener bug');
+      });
+      cm.on('jsonrpc_response', responded);
+      cm.on('message_gap', gap);
+
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+
+      await vi.waitFor(() => {
+        expect(gap).toHaveBeenCalledTimes(2);
+      });
+      expect(responded).toHaveBeenCalledOnce();
     });
 
     it('lets a wallet terminate end the session without a gap announcement', async () => {
       const { cm, socket, kex } = await pairedManager();
-      kex.decryptMessage.mockImplementation((_ciphertext, onSkipped) => {
-        onSkipped?.(1);
-        return Promise.resolve(JSON.stringify({ type: 'terminate' }));
-      });
+      kex.decryptMessage
+        .mockImplementationOnce((_ciphertext, onSkipped) => {
+          onSkipped?.(1);
+          return Promise.resolve(
+            JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id: 'req-1', result: '0x1' })
+          );
+        })
+        .mockImplementationOnce((_ciphertext, onSkipped) => {
+          onSkipped?.(1);
+          return Promise.resolve(JSON.stringify({ type: 'terminate' }));
+        });
       const gap = vi.fn();
       const terminated = vi.fn();
       cm.on('message_gap', gap);
       cm.on('session_terminated', terminated);
 
       socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
 
       await vi.waitFor(() => {
         expect(terminated).toHaveBeenCalledOnce();
       });
-      expect(gap).not.toHaveBeenCalled();
+      expect(gap).toHaveBeenCalledOnce();
     });
 
-    it('counts a failure only when the open failed, and a gap resets the failure count', async () => {
+    it('counts a failure only when the open failed, and a success after a gap resets the count', async () => {
       const { cm, socket, kex } = await pairedManager();
       const terminated = vi.fn();
+      const gap = vi.fn();
       cm.on('session_terminated', terminated);
-      const answer = (onSkipped?: (skipped: number) => void) => {
-        onSkipped?.(1);
-        return Promise.resolve(
-          JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id: 'req-2', result: '0x1' })
-        );
-      };
+      cm.on('message_gap', gap);
       kex.decryptMessage
         .mockRejectedValueOnce(new Error('AEAD tag failed'))
-        .mockImplementationOnce((_ciphertext, onSkipped) => answer(onSkipped))
+        .mockImplementationOnce((_ciphertext, onSkipped) => {
+          onSkipped?.(1);
+          return Promise.resolve(
+            JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id: 'req-2', result: '0x1' })
+          );
+        })
         .mockRejectedValueOnce(new Error('AEAD tag failed'));
 
       socket.emit('message', walletCiphertext(cm));
@@ -531,8 +577,9 @@ describe('ConnectionManager desync teardown', () => {
         expect(kex.decryptMessage).toHaveBeenCalledTimes(3);
       });
       await vi.waitFor(() => {
-        expect(cm.getStatus()).not.toBe(ConnectionStatus.KEY_EXCHANGE);
+        expect(gap).toHaveBeenCalledOnce();
       });
+      // One failure, a success, one failure: never two in a row.
       expect(terminated).not.toHaveBeenCalled();
       expect(cm.isPaired()).toBe(true);
     });

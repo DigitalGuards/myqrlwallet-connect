@@ -271,7 +271,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   private inflightKey: string;
   private orphanedRequests = new Map<
     string | number,
-    { method: string; expectedChainId?: string | undefined }
+    { method: string; expectedChainId?: string | undefined; lostReported?: boolean }
   >();
   // Random per-instance prefix keeps request ids unique across page loads.
   // A bare counter restarts at 1 on reload, and the relay buffers messages
@@ -473,8 +473,8 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       }
     });
 
-    this.connectionManager.on('message_gap', ({ skipped, answeredId }) => {
-      this.handleMessageGap(skipped, answeredId);
+    this.connectionManager.on('message_gap', ({ skipped, answeredId, joinEpoch }) => {
+      this.handleMessageGap(skipped, answeredId, joinEpoch);
     });
 
     this.connectionManager.on('session_terminated', () => {
@@ -599,25 +599,47 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   }
 
   /**
-   * Wallet messages were lost before the one being dispatched. The answer to any
-   * request already sent may have been among them, so each one except the request
-   * this message answers fails now with a typed error, and the page decides
-   * whether to ask again. Requests sent from now on are unaffected. Nothing is
-   * resent. This runs synchronously, so no request can slip in between the
-   * snapshot and the rejections. Unlike cancelAllRequests it leaves
-   * requestGeneration and the queue of requests that were never sent alone.
+   * Wallet messages were lost before the one being dispatched. They went to a
+   * socket that closed before the latest channel join, so only a request sent
+   * before that join can have had its answer among them. Each such request,
+   * except the one this message answers, fails now with a typed error and the
+   * page decides whether to ask again. Requests sent after that join are
+   * unaffected. Nothing is resent. This runs synchronously, so no request can
+   * slip in between the selection and the rejections. Unlike cancelAllRequests
+   * it leaves requestGeneration and the queue of requests that were never sent
+   * alone.
+   *
+   * The lost messages may not have held the answer. A restricted request that
+   * was rejected here keeps its in-flight record, so an answer that still
+   * arrives is delivered as a late_response and the user's approval is not
+   * discarded.
    */
-  private handleMessageGap(skipped: number, answeredId: string | number | undefined): void {
-    const lost = [...this.pendingRequests].filter(([id]) => id !== answeredId);
+  private handleMessageGap(
+    skipped: number,
+    answeredId: string | number | undefined,
+    joinEpoch: number
+  ): void {
+    const lost = [...this.pendingRequests].filter(
+      ([id, pending]) => id !== answeredId && (pending.joinEpoch ?? 0) < joinEpoch
+    );
     for (const [id, pending] of lost) {
       this.pendingRequests.delete(id);
       pending.reject(new ResponseLostError(pending.method, skipped));
+      if (classifyRpcMethod(pending.method) === 'restricted') {
+        this.persistInflight(id, pending.method, pending.expectedChainId);
+        this.orphanedRequests.set(id, {
+          method: pending.method,
+          expectedChainId: pending.expectedChainId,
+          lostReported: true,
+        });
+      }
     }
     // Requests of an earlier page load have no awaiting promise. Their answer
-    // would have arrived as a late_response, so the loss is reported the same way.
-    for (const [id, orphan] of [...this.orphanedRequests]) {
-      if (id === answeredId) continue;
-      this.settleInflight(id);
+    // would have arrived as a late_response, so the loss is reported the same
+    // way, once. The record stays in case the answer still arrives.
+    for (const [id, orphan] of this.orphanedRequests) {
+      if (id === answeredId || orphan.lostReported) continue;
+      orphan.lostReported = true;
       this.emit('late_response', {
         id,
         method: orphan.method,
@@ -879,6 +901,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
         resolve,
         reject,
         timestamp: Date.now(),
+        joinEpoch: this.connectionManager.getJoinEpoch(),
       };
 
       this.pendingRequests.set(id, pending);

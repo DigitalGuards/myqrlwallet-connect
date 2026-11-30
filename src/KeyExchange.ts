@@ -484,8 +484,9 @@ export class KeyExchange extends EventEmitter<KeyExchangeEvents> {
         throw new Error('KeyExchange: session changed while decrypting');
       }
       // Another decrypt may have advanced the counter while this one awaited.
-      // Commit only a number that is still ahead of it, and assign instead of
-      // incrementing so the counter can never move backwards.
+      // Commit only a number that is still ahead of it, and assign the accepted
+      // number plus one (an increment could double-advance), so the counter
+      // never moves backwards.
       if (accepted < session.recvSeq) {
         throw new Error('KeyExchange: receive counter moved past this message');
       }

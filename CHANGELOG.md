@@ -13,12 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that wallet messages never reached this page.
 - `ResponseLostError` (exported, with the constant `RESPONSE_LOST_CODE`). Its
   stable `code` is `'response_lost'`, and it carries `method` and `skipped`. It
-  rejects every request that was in flight when a gap was found, except the
-  request that the revealing message answers. The wallet may have answered and
-  acted, so check the chain before you ask again. Nothing is resent. A request
-  of an earlier page load that was still in flight is reported as a
+  rejects every request that was sent before the latest channel join when a gap
+  is found, except the request that the revealing message answers. A request
+  sent after that join is unaffected, because the lost messages went to a socket
+  that closed before it. The wallet may have answered and acted, so check the
+  chain before you ask again. Nothing is resent. If the answer to a rejected
+  approval-bound request still arrives, it is delivered as a `late_response`. A
+  request of an earlier page load that was still in flight is reported once as a
   `late_response` with an `error` whose `data` is
   `{ reason: 'response_lost', skipped }`.
+- `ConnectionManager.getJoinEpoch()`, the number of completed channel joins.
 
 ### Changed
 

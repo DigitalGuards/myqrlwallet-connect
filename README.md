@@ -219,21 +219,23 @@ reaches the page. The SDK reads the next wallet message even when up to 4
 messages before it were lost, so the session keeps working. A gap of 5 or more
 lost messages still ends the session as before.
 
-When the SDK detects a gap it does three things, and resends nothing:
+The lost messages went to a socket that closed before the page's latest channel
+join (a reconnect, or the restore after a reload). A request sent after that
+join cannot have its answer among them, so the SDK leaves it alone. When the
+SDK detects a gap it does three things, and resends nothing:
 
 - It emits `message_gap` with `{ skipped }`, the number of lost messages.
-- It rejects every request that was in flight, except the one the message that
-  revealed the gap answers, with `ResponseLostError`. The wallet may have
-  answered and acted. Check the chain (for a transaction, the sender's nonce or
-  the transaction by hash) before you ask again. A late answer to a rejected
-  request is dropped.
-- It reports a request that an earlier page load left in flight (a restricted
-  request, kept across a reload) as a `late_response` with an `error` whose
-  `data` is `{ reason: 'response_lost', skipped }`.
-
-A request sent after the gap is detected is not affected. A request sent
-between the loss and the detection cannot be told apart from one sent before it,
-so it is rejected as well, and that rejection can be a false alarm.
+- It rejects every request that was sent before the latest join, except the one
+  the message that revealed the gap answers, with `ResponseLostError`. The
+  wallet may have answered and acted. Check the chain (for a transaction, the
+  sender's nonce or the transaction by hash) before you ask again. If the
+  answer to a rejected approval-bound request (a transaction, a signature,
+  `qrl_requestAccounts`, a chain switch) still arrives, it is delivered as a
+  `late_response`. The answer to a rejected read is dropped.
+- It reports a request that an earlier page load left in flight (an
+  approval-bound request, kept across a reload) as a `late_response` with an
+  `error` whose `data` is `{ reason: 'response_lost', skipped }`, once. An
+  answer that still arrives is delivered as a second `late_response`.
 
 ```typescript
 import { ResponseLostError } from '@qrlwallet/connect';
