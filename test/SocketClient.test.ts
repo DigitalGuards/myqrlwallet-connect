@@ -751,4 +751,128 @@ describe('SocketClient', () => {
       await expect(client.closeChannel()).resolves.toBe(false);
     });
   });
+
+  describe('relay redelivery', () => {
+    const EPOCH = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+
+    function joinWith(response: unknown): void {
+      mockSocket.emit.mockImplementation(
+        (event: string, _payload: unknown, callback?: (response: unknown) => void) => {
+          if (event === 'join_channel' && callback) callback(response);
+        }
+      );
+    }
+
+    function hooks(onJoinAck = vi.fn(() => true)) {
+      const claim = vi.fn(() => ({ epoch: EPOCH, last: 4 }));
+      client.setDeliveryHooks({ claim, onJoinAck });
+      return { claim, onJoinAck };
+    }
+
+    it('sends the claim on every join and nothing without hooks', async () => {
+      client.connect();
+      mockSocket.connected = true;
+      joinWith({ success: true });
+      await client.joinChannel('chan');
+      hooks();
+      await client.joinChannel('chan');
+
+      const payloads = mockSocket.emit.mock.calls
+        .filter((call) => call[0] === 'join_channel')
+        .map((call) => call[1]);
+      expect(payloads).toEqual([
+        { channelId: 'chan', clientType: 'dapp' },
+        { channelId: 'chan', clientType: 'dapp', redelivery: { v: 1, epoch: EPOCH, last: 4 } },
+      ]);
+    });
+
+    it('hands the acknowledgement and the list to the owner synchronously and empties the result', async () => {
+      client.connect();
+      mockSocket.connected = true;
+      const listed = [{ id: 'chan', clientType: 'wallet', message: 'x' }];
+      joinWith({ success: true, bufferedMessages: listed, redelivery: { v: 1, epoch: EPOCH, through: 6 } });
+      const order: string[] = [];
+      const { onJoinAck } = hooks(
+        vi.fn(() => {
+          order.push('hook');
+          return true;
+        })
+      );
+
+      const joined = client.joinChannel('chan').then((result) => {
+        order.push('resolved');
+        return result;
+      });
+      const result = await joined;
+
+      expect(onJoinAck).toHaveBeenCalledExactlyOnceWith('chan', { epoch: EPOCH, through: 6 }, listed);
+      expect(order).toEqual(['hook', 'resolved']);
+      expect(result.bufferedMessages).toEqual([]);
+      expect(result.redelivery).toEqual({ epoch: EPOCH, through: 6 });
+    });
+
+    it('keeps the list for the caller when the owner does not take it, and for a legacy relay', async () => {
+      client.connect();
+      mockSocket.connected = true;
+      const listed = [{ id: 'chan', clientType: 'wallet', message: 'x' }];
+      joinWith({ success: true, bufferedMessages: listed });
+      const { onJoinAck } = hooks(vi.fn(() => false));
+
+      const result = await client.joinChannel('chan');
+
+      expect(onJoinAck).toHaveBeenCalledExactlyOnceWith('chan', null, listed);
+      expect(result.bufferedMessages).toEqual(listed);
+      expect(result.redelivery).toBeUndefined();
+    });
+
+    it.each([
+      ['wrong version', { v: 2, epoch: EPOCH, through: 1 }],
+      ['bad epoch', { v: 1, epoch: 'not valid!', through: 1 }],
+      ['negative number', { v: 1, epoch: EPOCH, through: -1 }],
+      ['fractional number', { v: 1, epoch: EPOCH, through: 1.5 }],
+      ['not an object', 'yes'],
+    ])('fails the join for a malformed redelivery field: %s', async (_name, redelivery) => {
+      client.connect();
+      mockSocket.connected = true;
+      joinWith({ success: true, redelivery });
+      const { onJoinAck } = hooks();
+
+      await expect(client.joinChannel('chan')).rejects.toThrow('invalid redelivery');
+      expect(onJoinAck).not.toHaveBeenCalled();
+    });
+
+    it('confirms through the relay event, never twice for one number, and only while active', async () => {
+      client.connect();
+      mockSocket.connected = true;
+      joinWith({ success: true, redelivery: { v: 1, epoch: EPOCH, through: 2 } });
+      hooks();
+      expect(client.confirmDelivery('chan', EPOCH, 3)).toBe(false);
+      await client.joinChannel('chan');
+      mockSocket.emit.mockClear();
+
+      expect(client.confirmDelivery('chan', EPOCH, 2)).toBe(false);
+      expect(client.confirmDelivery('chan', EPOCH, 5)).toBe(true);
+      expect(client.confirmDelivery('chan', EPOCH, 5)).toBe(false);
+      expect(client.confirmDelivery('other', EPOCH, 9)).toBe(false);
+      expect(mockSocket.emit).toHaveBeenCalledExactlyOnceWith('delivery_ack', {
+        channelId: 'chan',
+        epoch: EPOCH,
+        through: 5,
+      });
+
+      const disconnected = mockSocket.on.mock.calls.find((c) => c[0] === 'disconnect')?.[1];
+      disconnected?.('transport close');
+      expect(client.confirmDelivery('chan', EPOCH, 6)).toBe(false);
+    });
+
+    it('does not confirm after a join that carried no redelivery', async () => {
+      client.connect();
+      mockSocket.connected = true;
+      joinWith({ success: true });
+      hooks(vi.fn(() => false));
+      await client.joinChannel('chan');
+
+      expect(client.confirmDelivery('chan', EPOCH, 1)).toBe(false);
+    });
+  });
 });

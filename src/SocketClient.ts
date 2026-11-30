@@ -74,8 +74,63 @@ interface SocketClientEvents {
   error: (err: Error) => void;
 }
 
+/** The relay's redelivery answer to a join (see docs/RFC-0002-RELAY-REDELIVERY.md). */
+export interface RedeliveryAck {
+  epoch: string;
+  /** Highest delivery number the relay holds as confirmed for this direction. */
+  through: number;
+}
+
+/** The receiver state the owner supplies for every join. */
+export interface DeliveryClaim {
+  epoch: string | null;
+  last: number;
+}
+
+/**
+ * Hooks the owner of a SocketClient installs to take part in redelivery.
+ * `claim` is called for every join, including the automatic rejoin. `onJoinAck`
+ * runs synchronously inside the acknowledgement callback, before any `message`
+ * event that follows it, and returns true when it queued the listed messages
+ * itself (then `bufferedMessages` of the join result is empty).
+ */
+export interface DeliveryHooks {
+  claim: (channelId: string) => DeliveryClaim;
+  onJoinAck: (
+    channelId: string,
+    redelivery: RedeliveryAck | null,
+    messages: unknown[]
+  ) => boolean;
+}
+
+const DELIVERY_EPOCH_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_DELIVERY_NUMBER = 2 ** 48;
+
+export function isDeliveryEpoch(value: unknown): value is string {
+  return typeof value === 'string' && DELIVERY_EPOCH_PATTERN.test(value);
+}
+
+export function isDeliveryNumber(value: unknown, min: number): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= min &&
+    value <= MAX_DELIVERY_NUMBER
+  );
+}
+
+/** Parse the relay's `redelivery` field. undefined when absent, null when malformed. */
+function parseRedeliveryAck(value: unknown): RedeliveryAck | null | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || value.v !== 1) return null;
+  if (!isDeliveryEpoch(value.epoch) || !isDeliveryNumber(value.through, 0)) return null;
+  return { epoch: value.epoch, through: value.through };
+}
+
 export interface JoinResult {
   bufferedMessages: unknown[];
+  /** Present when the relay answered with redelivery for this socket. */
+  redelivery?: RedeliveryAck;
   /**
    * Base64-encoded KEM public key the relay has bound to this channel.
    * Populated for wallet joins (v3 protocol). `null` if the dApp hasn't
@@ -127,6 +182,14 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
     reject: (error: Error) => void;
     watchdog: ReturnType<typeof setTimeout>;
   } | null = null;
+  private deliveryHooks: DeliveryHooks | null = null;
+  // Redelivery state of the current socket: true only while the latest join
+  // acknowledgement carried `redelivery`. The epoch and number below are what
+  // the relay already holds as confirmed, so a confirmation is sent only when
+  // it moves that number.
+  private redeliveryActive = false;
+  private confirmedEpoch: string | null = null;
+  private confirmedThrough = 0;
   private pendingSends = new Set<PendingSend>();
   private pendingJoinAttempts = new Set<PendingJoinAttempt>();
 
@@ -157,6 +220,28 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
   setChannelPublicKey(channelId: string, publicKeyBase64: string): void {
     SocketClient.assertDappKey(this.clientType, publicKeyBase64);
     this.channelPublicKeys.set(channelId, publicKeyBase64);
+  }
+
+  /** Install the redelivery hooks of this client's owner. */
+  setDeliveryHooks(hooks: DeliveryHooks | null): void {
+    this.deliveryHooks = hooks;
+  }
+
+  /**
+   * Confirm that messages up to `through` of `epoch` were processed. A relay
+   * event outside the encrypted channel: it consumes no send number. Returns
+   * true when it was emitted. Nothing is sent without redelivery on the current
+   * socket, for another channel, or when the relay already holds this number.
+   */
+  confirmDelivery(channelId: string, epoch: string, through: number): boolean {
+    const socket = this.socket;
+    if (!socket?.connected || !this.redeliveryActive || this.channelId !== channelId) return false;
+    if (!isDeliveryEpoch(epoch) || !isDeliveryNumber(through, 1)) return false;
+    if (this.confirmedEpoch === epoch && through <= this.confirmedThrough) return false;
+    this.confirmedEpoch = epoch;
+    this.confirmedThrough = through;
+    socket.emit('delivery_ack', { channelId, epoch, through });
+    return true;
   }
 
   getChannelPublicKey(channelId: string): string | null {
@@ -239,6 +324,7 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
       this.rejectPendingSends(
         new Error(`Socket disconnected before relay acknowledgement: ${reason}`)
       );
+      this.redeliveryActive = false;
       this.emit('disconnected', reason);
     });
 
@@ -405,11 +491,19 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
         channelId: string;
         clientType: 'dapp' | 'wallet';
         publicKey?: string;
+        redelivery?: { v: 1; epoch: string | null; last: number };
       } = { channelId, clientType: this.clientType };
       const channelKey = this.clientType === 'dapp' ? this.getChannelPublicKey(channelId) : null;
       if (channelKey) payload.publicKey = channelKey;
+      const hooks = this.deliveryHooks;
+      let claim: DeliveryClaim | null = null;
+      if (hooks) {
+        claim = hooks.claim(channelId);
+        payload.redelivery = { v: 1, epoch: claim.epoch, last: claim.last };
+      }
 
       socket.emit('join_channel', payload, (response: unknown) => {
+        if (settled) return;
         if (!isRecord(response)) {
           abandonJoin();
           finish({ error: new Error('Relay returned a malformed join acknowledgement') });
@@ -447,10 +541,37 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
             finish({ error: new Error('Relay returned an invalid termination status') });
             return;
           }
+          const redelivery = parseRedeliveryAck(response.redelivery);
+          if (redelivery === null) {
+            abandonJoin();
+            finish({ error: new Error('Relay returned an invalid redelivery acknowledgement') });
+            return;
+          }
           log('Socket', `Joined channel ${channelId}`);
+          const messages = Array.isArray(rawMessages) ? rawMessages.slice() : [];
+          // Redelivery bookkeeping and the owner's hook run here, synchronously,
+          // so the listed messages are queued before any `message` event that
+          // follows this acknowledgement is dispatched.
+          let active = false;
+          if (redelivery !== undefined && claim !== null && response.terminated !== true) {
+            active = true;
+            const sentLast = claim.epoch === redelivery.epoch ? claim.last : 0;
+            this.confirmedEpoch = redelivery.epoch;
+            this.confirmedThrough = Math.max(redelivery.through, sentLast);
+          }
+          this.redeliveryActive = active;
+          let consumed = false;
+          if (hooks && response.terminated !== true) {
+            try {
+              consumed = hooks.onJoinAck(channelId, active && redelivery ? redelivery : null, messages);
+            } catch (hookError) {
+              logError('Socket', 'Delivery hook failed:', hookError);
+            }
+          }
           finish({
             result: {
-              bufferedMessages: Array.isArray(rawMessages) ? rawMessages.slice() : [],
+              bufferedMessages: consumed ? [] : messages,
+              ...(active && redelivery ? { redelivery } : {}),
               channelPublicKey: typeof rawPublicKey === 'string' ? rawPublicKey : null,
               participants,
               terminated: response.terminated === true,
