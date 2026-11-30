@@ -1,7 +1,7 @@
 import { describe, it, expect, assert, vi, beforeEach, afterEach } from 'vitest';
 import EventEmitter from 'eventemitter3';
 import { ConnectionStatus, ResponseLostError } from '../src/types.js';
-import { isCurrentQrlAddress } from '../src/config.js';
+import { isCurrentQrlAddress, REQUEST_TIMEOUT_MS } from '../src/config.js';
 import type { ConnectionManager } from '../src/ConnectionManager.js';
 import { at } from './helpers.js';
 
@@ -1619,6 +1619,42 @@ describe('QRLConnectProvider', () => {
         result: '0xhash',
       });
       await reloaded.disconnect();
+    });
+
+    it('stops listing a record of an earlier page load after the request timeout, and still delivers its answer', async () => {
+      vi.useFakeTimers();
+      try {
+        store.set(
+          INFLIGHT_KEY,
+          JSON.stringify([{ id: 'old-1', method: 'qrl_sendTransaction', ts: Date.now() }])
+        );
+        const reloaded = new QRLConnectProvider(defaultOptions);
+        const reloadedCM = latestMockCM;
+        const onGap = vi.fn();
+        const late = vi.fn<(payload: LateResponse) => void>();
+        reloaded.on('message_gap', onGap);
+        reloaded.on('late_response', late);
+
+        reloadedCM.emit('message_gap', { skipped: 1, answeredId: undefined });
+        expect(at(onGap.mock.calls, 0)[0]).toEqual({
+          skipped: 1,
+          pendingApprovals: [{ id: 'old-1', method: 'qrl_sendTransaction' }],
+        });
+
+        vi.advanceTimersByTime(REQUEST_TIMEOUT_MS + 1000);
+        reloadedCM.emit('message_gap', { skipped: 1, answeredId: undefined });
+        expect(at(onGap.mock.calls, 1)[0]).toEqual({ skipped: 1, pendingApprovals: [] });
+
+        reloadedCM.emit('jsonrpc_response', { jsonrpc: '2.0', id: 'old-1', result: '0xhash' });
+        expect(late).toHaveBeenCalledExactlyOnceWith({
+          id: 'old-1',
+          method: 'qrl_sendTransaction',
+          result: '0xhash',
+        });
+        await reloaded.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('survives a throwing message_gap listener and still rejects the pending read', async () => {

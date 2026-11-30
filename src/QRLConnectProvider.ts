@@ -271,7 +271,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   private inflightKey: string;
   private orphanedRequests = new Map<
     string | number,
-    { method: string; expectedChainId?: string | undefined }
+    { method: string; expectedChainId?: string | undefined; ts: number }
   >();
   // Random per-instance prefix keeps request ids unique across page loads.
   // A bare counter restarts at 1 on reload, and the relay buffers messages
@@ -300,6 +300,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       this.orphanedRequests.set(rec.id, {
         method: rec.method,
         expectedChainId: rec.expectedChainId,
+        ts: rec.ts,
       });
     }
 
@@ -626,8 +627,14 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
         lostReads.push(pending);
       }
     }
+    // A record of an earlier page load is listed until its request timeout has
+    // passed, the time its own page would have given up on it. Its answer is
+    // still delivered as a late_response whenever it arrives.
+    const now = Date.now();
     for (const [id, orphan] of this.orphanedRequests) {
-      if (id !== answeredId) pendingApprovals.push({ id, method: orphan.method });
+      if (id !== answeredId && now - orphan.ts <= REQUEST_TIMEOUT_MS) {
+        pendingApprovals.push({ id, method: orphan.method });
+      }
     }
     try {
       this.emit('message_gap', { skipped, pendingApprovals });

@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `message_gap` provider event with `{ skipped, pendingApprovals }`, emitted when
   the SDK finds that wallet messages never reached this page. `pendingApprovals`
   lists the approval-bound requests (`{ id, method }`) that are still pending,
-  including those of an earlier page load. Do not send such a request again:
+  including those of an earlier page load (those are listed until the request
+  timeout of 5 minutes has passed). Do not send such a request again:
   wait for its answer or its `late_response`, and for a transaction check the
   chain before any new attempt. Accounts and chain may be stale after a gap, since
   a lost `wallet_info` is not replayed.

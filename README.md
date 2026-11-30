@@ -228,7 +228,8 @@ When the SDK finds a gap it resends nothing and does this:
 - It emits `message_gap` with `{ skipped, pendingApprovals }`. `pendingApprovals`
   lists the approval-bound requests (a transaction, a signature,
   `qrl_requestAccounts`, a chain switch) that are still pending, including those
-  of an earlier page load. Do not send such a request again: the wallet may still
+  of an earlier page load (those are listed until the request timeout of 5
+  minutes has passed). Do not send such a request again: the wallet may still
   be showing its prompt. Wait for its answer or its `late_response`, and for a
   transaction check the chain (the sender's nonce or the transaction by hash)
   before any new attempt. Accounts and chain may be stale after a gap, because a
