@@ -563,11 +563,35 @@ async function run() {
     }
     console.log('    dApp resolved the request that was buffered while the wallet was away');
 
-    console.log('18. Desync teardown: wallet skips a seq (simulated relay buffer drop)');
-    // Burn one wallet sendSeq without delivering the ciphertext: exactly what
-    // a relay buffer TTL/cap drop looks like to the dApp. Every subsequent
-    // ciphertext must fail its tag; two in a row must tombstone the channel.
+    console.log('18. A lost wallet message is tolerated: the dApp reports the gap and keeps the session');
+    // Burn one wallet sendSeq without delivering the ciphertext: what a message
+    // handed to a closing socket looks like to the dApp.
     await walletKex.encryptMessage(JSON.stringify({ type: MessageType.PING }));
+    const sawGap = new Promise((resolve) => {
+      dapp.on('message_gap', resolve);
+    });
+    await sendMessage(
+      walletSocket,
+      channelIdStr,
+      'wallet',
+      await walletKex.encryptMessage(JSON.stringify({ type: MessageType.PING }))
+    );
+    const gap = await sawGap;
+    if (gap.skipped !== 1) {
+      throw new Error(`expected a gap of 1, got ${JSON.stringify(gap)}`);
+    }
+    if (!dapp.isPaired()) {
+      throw new Error('dApp lost the session over a single lost message');
+    }
+    console.log('    dApp reported message_gap {skipped: 1} and stayed paired');
+
+    console.log('19. Desync teardown: wallet skips more than the look-ahead (simulated relay buffer drop)');
+    // Burn 5 wallet sendSeqs (one more than the look-ahead of 4) without
+    // delivering them. Every subsequent ciphertext must fail its tag; two in a
+    // row must tombstone the channel.
+    for (let i = 0; i < 5; i++) {
+      await walletKex.encryptMessage(JSON.stringify({ type: MessageType.PING }));
+    }
     const sawTerminalDisconnect = new Promise((resolve) => {
       dapp.on('disconnect', resolve);
     });
@@ -600,7 +624,7 @@ async function run() {
 
     const stats = io.channelManager.getStats();
     console.log(
-      `19. Relay stats: channels=${stats.activeChannels} participants=${stats.totalParticipants}`
+      `20. Relay stats: channels=${stats.activeChannels} participants=${stats.totalParticipants}`
     );
 
     console.log('\n✅ E2E protocol-v3 SUCCESS');

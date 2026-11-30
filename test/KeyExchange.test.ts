@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, assert } from 'vitest';
 import { at } from './helpers.js';
 import { malformed } from './helpers/malformed.js';
-import { KeyExchange } from '../src/KeyExchange.js';
+import { KeyExchange, RECV_LOOKAHEAD } from '../src/KeyExchange.js';
 import { KeyExchangeMessageType } from '../src/types.js';
 import { PAIRING_CAPABILITY_LEN, PROTOCOL_VERSION } from '../src/config.js';
 import {
@@ -435,6 +435,243 @@ describe('KeyExchange v3', () => {
       const ciphertext = await dapp.encryptMessage('still-bound');
       await expect(wallet.decryptMessage(ciphertext)).resolves.toBe('still-bound');
       expect(dapp.getSession()?.sendSeq).toBe(2);
+    });
+  });
+
+  describe('receive look-ahead (dApp side)', () => {
+    const recvSeqOf = (kx: KeyExchange): number | undefined => kx.getSession()?.recvSeq;
+
+    async function establish(): Promise<void> {
+      const synack = await initiateSynAck();
+      const ack = await dapp.onSynAck(CID, synack);
+      assert.isNotNull(ack);
+      dapp.confirmOriginatorAckDelivered();
+      await wallet.onAck(ack);
+    }
+
+    /** Wallet messages numbered 1..count, as the wallet would send them. */
+    async function walletSends(count: number): Promise<string[]> {
+      const out: string[] = [];
+      for (let i = 1; i <= count; i++) out.push(await wallet.encryptMessage(`m${i}`));
+      return out;
+    }
+
+    it('reads the next message after one was lost and reports the skip', async () => {
+      await establish();
+      const [, m2, m3] = await walletSends(3);
+      const skipped = vi.fn();
+
+      await expect(dapp.decryptMessage(m2 ?? '', skipped)).resolves.toBe('m2');
+
+      expect(skipped).toHaveBeenCalledExactlyOnceWith(1);
+      expect(recvSeqOf(dapp)).toBe(3);
+      const quiet = vi.fn();
+      await expect(dapp.decryptMessage(m3 ?? '', quiet)).resolves.toBe('m3');
+      expect(quiet).not.toHaveBeenCalled();
+      expect(recvSeqOf(dapp)).toBe(4);
+    });
+
+    it('accepts a gap of exactly RECV_LOOKAHEAD and refuses one more, without changing state', async () => {
+      await establish();
+      const sent = await walletSends(RECV_LOOKAHEAD + 3);
+      const tooFar = sent[RECV_LOOKAHEAD + 1] ?? '';
+      const edge = sent[RECV_LOOKAHEAD] ?? '';
+      const skipped = vi.fn();
+
+      await expect(dapp.decryptMessage(tooFar, skipped)).rejects.toThrow();
+      expect(skipped).not.toHaveBeenCalled();
+      expect(recvSeqOf(dapp)).toBe(1);
+
+      await expect(dapp.decryptMessage(edge, skipped)).resolves.toBe(`m${RECV_LOOKAHEAD + 1}`);
+      expect(skipped).toHaveBeenCalledExactlyOnceWith(RECV_LOOKAHEAD);
+      expect(recvSeqOf(dapp)).toBe(RECV_LOOKAHEAD + 2);
+    });
+
+    it('never accepts a number below the expected one, also after a gap', async () => {
+      await establish();
+      const sent = await walletSends(4);
+      await expect(dapp.decryptMessage(sent[2] ?? '')).resolves.toBe('m3');
+      expect(recvSeqOf(dapp)).toBe(4);
+
+      for (const old of [sent[0], sent[1], sent[2]]) {
+        await expect(dapp.decryptMessage(old ?? '')).rejects.toThrow();
+        expect(recvSeqOf(dapp)).toBe(4);
+      }
+      await expect(dapp.decryptMessage(sent[3] ?? '')).resolves.toBe('m4');
+    });
+
+    it('survives two gaps in a row', async () => {
+      await establish();
+      const sent = await walletSends(6);
+      const skipped = vi.fn();
+
+      await expect(dapp.decryptMessage(sent[1] ?? '', skipped)).resolves.toBe('m2');
+      await expect(dapp.decryptMessage(sent[3] ?? '', skipped)).resolves.toBe('m4');
+      await expect(dapp.decryptMessage(sent[4] ?? '', skipped)).resolves.toBe('m5');
+
+      expect(skipped.mock.calls).toEqual([[1], [1]]);
+      expect(recvSeqOf(dapp)).toBe(6);
+    });
+
+    it('counts a junk ciphertext as one failed open that changes nothing', async () => {
+      await establish();
+      const junk = toBase64(new Uint8Array(40).fill(7));
+      const decrypt = vi.spyOn(globalThis.crypto.subtle, 'decrypt');
+      const skipped = vi.fn();
+
+      await expect(dapp.decryptMessage(junk, skipped)).rejects.toThrow();
+
+      // One rejection for the caller, RECV_LOOKAHEAD + 1 verifications inside.
+      expect(decrypt).toHaveBeenCalledTimes(RECV_LOOKAHEAD + 1);
+      expect(skipped).not.toHaveBeenCalled();
+      expect(recvSeqOf(dapp)).toBe(1);
+      decrypt.mockRestore();
+      const [m1] = await walletSends(1);
+      await expect(dapp.decryptMessage(m1 ?? '')).resolves.toBe('m1');
+    });
+
+    it('binds each candidate number into the nonce and the AAD', async () => {
+      await establish();
+      const [m1, m2] = await walletSends(2);
+      // m2 was sealed for number 2. Presented as the expected number 1 it must
+      // not open; it opens only as candidate 2.
+      const walletSession = wallet.getSession();
+      assert.isNotNull(walletSession);
+      const wrongAad = await seal(
+        walletSession.key,
+        walletSession.sendDir,
+        2,
+        new Uint8Array(32),
+        new TextEncoder().encode('wrong transcript')
+      );
+      await expect(dapp.decryptMessage(toBase64(wrongAad))).rejects.toThrow();
+      await expect(dapp.decryptMessage(m2 ?? '')).resolves.toBe('m2');
+      await expect(dapp.decryptMessage(m1 ?? '')).rejects.toThrow();
+    });
+
+    it('opens a frame sealed for number N only when the expected number is within 4 below N', async () => {
+      await establish();
+      const sent = await walletSends(10);
+      const frame9 = sent[8] ?? '';
+
+      // Expected 4: N=9 is 5 ahead, beyond the window.
+      for (let i = 1; i <= 3; i++) await dapp.decryptMessage(sent[i - 1] ?? '');
+      expect(recvSeqOf(dapp)).toBe(4);
+      await expect(dapp.decryptMessage(frame9)).rejects.toThrow();
+      expect(recvSeqOf(dapp)).toBe(4);
+
+      // Expected 5: N=9 is exactly 4 ahead.
+      await dapp.decryptMessage(sent[3] ?? '');
+      const skipped = vi.fn();
+      await expect(dapp.decryptMessage(frame9, skipped)).resolves.toBe('m9');
+      expect(skipped).toHaveBeenCalledExactlyOnceWith(4);
+
+      // Expected 10: N=9 is old.
+      await expect(dapp.decryptMessage(frame9)).rejects.toThrow();
+      expect(recvSeqOf(dapp)).toBe(10);
+    });
+
+    it('ends without a commit when the session is reset between two trial opens', async () => {
+      await establish();
+      const [, m2] = await walletSends(2);
+      const realDecrypt = globalThis.crypto.subtle.decrypt.bind(globalThis.crypto.subtle);
+      const decrypt = vi
+        .spyOn(globalThis.crypto.subtle, 'decrypt')
+        .mockImplementationOnce(async (...args: Parameters<SubtleCrypto['decrypt']>) => {
+          // The first trial (number 1) is about to fail; the session goes away.
+          dapp.reset();
+          return realDecrypt(...args);
+        });
+      const skipped = vi.fn();
+
+      await expect(dapp.decryptMessage(m2 ?? '', skipped)).rejects.toThrow(
+        'session changed while decrypting'
+      );
+
+      decrypt.mockRestore();
+      expect(skipped).not.toHaveBeenCalled();
+      expect(dapp.getSession()).toBeNull();
+    });
+
+    it('checkpoints the advanced counter in the persisted session', async () => {
+      await establish();
+      const [, , m3] = await walletSends(3);
+      await dapp.decryptMessage(m3 ?? '');
+      const persisted = await dapp.exportPersisted();
+      expect(persisted?.recvSeq).toBe(4);
+    });
+
+    it('keeps the wallet side strict while the dApp side looks ahead', async () => {
+      await establish();
+      const [, w2] = await walletSends(2);
+      await expect(dapp.decryptMessage(w2 ?? '')).resolves.toBe('m2');
+      const m1 = await dapp.encryptMessage('q1');
+      const m2 = await dapp.encryptMessage('q2');
+      const skipped = vi.fn();
+
+      await expect(wallet.decryptMessage(m2, skipped)).rejects.toThrow();
+      expect(skipped).not.toHaveBeenCalled();
+      expect(recvSeqOf(wallet)).toBe(1);
+      await expect(wallet.decryptMessage(m1)).resolves.toBe('q1');
+      await expect(wallet.decryptMessage(m2)).resolves.toBe('q2');
+    });
+
+    it('does not try a candidate beyond the last safe integer', async () => {
+      await establish();
+      const walletSession = wallet.getSession();
+      assert.isNotNull(walletSession);
+      const dappPersisted = await dapp.exportPersisted();
+      assert.isNotNull(dappPersisted);
+      dappPersisted.recvSeq = Number.MAX_SAFE_INTEGER - 3;
+      const nearEnd = new KeyExchange(true, await KeyExchange.sessionFromPersisted(dappPersisted));
+
+      const atLimit = await seal(
+        walletSession.key,
+        walletSession.sendDir,
+        Number.MAX_SAFE_INTEGER,
+        walletSession.htx,
+        new TextEncoder().encode('past the limit')
+      );
+      const lastSafe = await seal(
+        walletSession.key,
+        walletSession.sendDir,
+        Number.MAX_SAFE_INTEGER - 1,
+        walletSession.htx,
+        new TextEncoder().encode('last safe')
+      );
+
+      await expect(nearEnd.decryptMessage(toBase64(atLimit))).rejects.toThrow();
+      expect(nearEnd.getSession()?.recvSeq).toBe(Number.MAX_SAFE_INTEGER - 3);
+      await expect(nearEnd.decryptMessage(toBase64(lastSafe))).resolves.toBe('last safe');
+      expect(nearEnd.getSession()?.recvSeq).toBe(Number.MAX_SAFE_INTEGER);
+      await expect(nearEnd.decryptMessage('AA==')).rejects.toThrow('receive counter exhausted');
+    });
+
+    it('accepts one of two identical concurrent ciphertexts and never moves the counter back', async () => {
+      await establish();
+      const [m1] = await walletSends(1);
+
+      const results = await Promise.allSettled([
+        dapp.decryptMessage(m1 ?? ''),
+        dapp.decryptMessage(m1 ?? ''),
+      ]);
+
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      expect(recvSeqOf(dapp)).toBe(2);
+    });
+
+    it('ends at the highest accepted number when two decrypts overlap', async () => {
+      await establish();
+      const sent = await walletSends(3);
+
+      const results = await Promise.allSettled([
+        dapp.decryptMessage(sent[2] ?? ''),
+        dapp.decryptMessage(sent[1] ?? ''),
+      ]);
+
+      // m2 commits first (number 2), then m3 (number 3): both open, no skip.
+      expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled']);
+      expect(recvSeqOf(dapp)).toBe(4);
     });
   });
 

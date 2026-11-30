@@ -210,6 +210,12 @@ function parseJsonRpcResponse(msg: Record<string, unknown>): JsonRpcResponse | n
   return out;
 }
 
+/** The request id a decrypted wire object answers, or undefined when it answers none. */
+function answeredRequestId(parsed: unknown): string | number | undefined {
+  if (!isRecord(parsed) || parsed.type !== MessageType.JSONRPC) return undefined;
+  return parseJsonRpcResponse(parsed)?.id;
+}
+
 function parsePersistedKex(v: unknown): PersistedSession | null {
   if (!isRecord(v)) return null;
   const { protocolVersion, cid, kAeadRaw, htx, sendDir, recvDir, sendSeq, recvSeq } = v;
@@ -357,6 +363,12 @@ interface ConnectionManagerEvents {
    */
   session_terminated: () => void;
   /**
+   * The wallet sent `skipped` messages that never reached this page (the relay
+   * handed them to a socket that was closing). The message that revealed the gap
+   * is about to be dispatched; `answeredId` is the request it answers, if any.
+   */
+  message_gap: (gap: { skipped: number; answeredId: string | number | undefined }) => void;
+  /**
    * The stored pairing cannot be rejoined: the relay refused its channel on
    * the dApp key binding. The session was dropped locally and the manager is
    * disconnected and ready for a fresh pairing.
@@ -410,13 +422,22 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   // SDK dropped a session the relay refused. disconnect() and
   // resetForNewChannel() compare it across their awaits.
   private sessionEndsObserved = 0;
+  // Counts the sessions the SDK ended itself without the relay confirming the
+  // tombstone. Only disconnect() reads it: a channel the SDK already ended has
+  // nothing left for the page's disconnect() to retire.
+  private unconfirmedTeardownsObserved = 0;
+  // A desync was found while a disconnect() or reset was retiring the channel.
+  // The retirement ends the session when it succeeds. When it ends without
+  // retiring, this teardown still has to run.
+  private deferredDesync: SessionWorkContext | null = null;
   private sessionCreatedAt = Date.now();
   private sessionGeneration = 0;
   private consecutiveDecryptFailures = 0;
   private static MAX_RECONNECT_FAILURES = 5;
-  // Nonces derive from the recv counter and there is no gap tolerance, so a
-  // genuinely desynced stream (peer advanced past us, e.g. the relay's
-  // buffer TTL dropped a ciphertext) fails EVERY subsequent open. Two in a
+  // Nonces derive from the recv counter. KeyExchange tolerates a gap of up to
+  // RECV_LOOKAHEAD lost messages. A peer that advanced further than that (e.g.
+  // the relay's buffer TTL dropped many ciphertexts) fails EVERY subsequent
+  // open, and a failure here means every candidate number failed. Two in a
   // row cannot happen on a healthy stream; requiring the second guards
   // against a one-off injected junk ciphertext killing a live session.
   private static MAX_DECRYPT_FAILURES = 2;
@@ -898,8 +919,8 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         return false;
       }
 
-      // Relay roster lets us know up front whether the wallet is present,
-      // rather than relying on a future participants_changed event.
+      // The relay roster tells us up front whether the wallet is present, so
+      // this does not wait for a participants_changed event.
       if (participants.includes('wallet')) {
         this.walletPresent = true;
       }
@@ -1330,6 +1351,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       // has nothing left to retire.
       if (this.sessionEndsObserved === endsBefore) {
         this.retirementsRunning--;
+        await this.runDeferredDesync();
         // A transient failure (network, timeout, a live participant): keep the
         // stored session and the tab's ownership so a later attempt can retire it.
         throw new Error('Unable to retire the previous relay channel', { cause: err });
@@ -1353,6 +1375,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     // the SDK dropped during the retirement leaves nothing to retire either.
     if (!relayRetired && this.sessionEndsObserved !== endsBefore) relayRetired = true;
     if (retirement.hadRelayChannel && !relayRetired) {
+      await this.runDeferredDesync();
       throw new Error('Unable to retire the previous relay channel');
     }
 
@@ -1397,6 +1420,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       this.keyExchange !== null;
     let relayRetired = false;
     const endsBefore = this.sessionEndsObserved;
+    const unconfirmedBefore = this.unconfirmedTeardownsObserved;
     this.retirementsRunning++;
     try {
       const retirement = await this.prepareRelayChannelForRetirement();
@@ -1411,9 +1435,17 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     } finally {
       this.retirementsRunning--;
     }
-    // See resetForNewChannel(): the wallet's own close can win the race.
-    if (!relayRetired && this.sessionEndsObserved !== endsBefore) relayRetired = true;
+    // See resetForNewChannel(): the wallet's own close can win the race. So can
+    // the SDK ending the session itself, confirmed or not.
+    if (
+      !relayRetired &&
+      (this.sessionEndsObserved !== endsBefore ||
+        this.unconfirmedTeardownsObserved !== unconfirmedBefore)
+    ) {
+      relayRetired = true;
+    }
     if (hadRelayChannel && !relayRetired) {
+      await this.runDeferredDesync();
       throw new Error('Unable to retire the relay channel');
     }
 
@@ -1522,8 +1554,11 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       // handleDecryptedMessage happen after recvSeq advanced and say nothing
       // about stream health, so they must not count toward a teardown.
       let decrypted: string;
+      let skipped = 0;
       try {
-        decrypted = await context.keyExchange.decryptMessage(message);
+        decrypted = await context.keyExchange.decryptMessage(message, (count) => {
+          skipped = count;
+        });
       } catch (err) {
         if (!this.isSessionWorkCurrent(context)) return;
         logError('ConnectionManager', 'Failed to decrypt message:', err);
@@ -1545,13 +1580,23 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         return;
       }
       if (!this.isSessionWorkCurrent(context)) return;
+      let parsed: unknown;
+      let parseFailed = false;
       try {
-        const parsed: unknown = JSON.parse(decrypted);
-        if (isRecord(parsed)) {
-          await this.handleDecryptedMessage(parsed, context);
-        } else {
-          warn('ConnectionManager', 'Dropping non-object decrypted payload');
-        }
+        parsed = JSON.parse(decrypted);
+      } catch (err) {
+        parseFailed = true;
+        logError('ConnectionManager', 'Failed to handle decrypted message:', err);
+      }
+      if (skipped > 0 && !(isRecord(parsed) && parsed.type === MessageType.TERMINATE)) {
+        this.announceGap(skipped, parsed);
+      }
+      if (!isRecord(parsed)) {
+        if (!parseFailed) warn('ConnectionManager', 'Dropping non-object decrypted payload');
+        return;
+      }
+      try {
+        await this.handleDecryptedMessage(parsed, context);
       } catch (err) {
         logError('ConnectionManager', 'Failed to handle decrypted message:', err);
       }
@@ -1559,9 +1604,26 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   }
 
   /**
+   * Tell the provider that wallet messages were lost, before it sees the message
+   * that revealed the gap. A throwing listener must not stop that message from
+   * being dispatched.
+   */
+  private announceGap(skipped: number, parsed: unknown): void {
+    try {
+      this.emit('message_gap', {
+        skipped,
+        answeredId: answeredRequestId(parsed),
+      });
+    } catch (err) {
+      logError('ConnectionManager', 'message_gap listener failed:', err);
+    }
+  }
+
+  /**
    * The receive stream is cryptographically unrecoverable: the peer's send
-   * counter is ahead of our recv counter for good (relay buffer TTL/cap
-   * dropped a ciphertext), so every future message would fail its tag.
+   * counter is ahead of our recv counter by more than the look-ahead for good
+   * (relay buffer TTL/cap dropped several ciphertexts), so every future message
+   * would fail its tag.
    * An encrypted TERMINATE cannot communicate this (the desynced peer could
    * not open it either); tombstone the channel on the relay instead so the
    * wallet learns the pairing is dead even if it only re-joins later, then
@@ -1569,6 +1631,15 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
    */
   private async teardownDesyncedSession(context: SessionWorkContext): Promise<void> {
     if (!this.isSessionWorkCurrent(context)) return;
+    if (this.retirementsRunning > 0) {
+      // A disconnect() or reset is retiring this channel and ends the session
+      // itself. Taking the channel here would make its own close find nothing
+      // to close and leave it with an unconfirmed tombstone. The wallet's
+      // goodbye to our TERMINATE can itself be the second failed open.
+      log('ConnectionManager', 'Desync found during a retirement; the retirement ends the session');
+      this.deferredDesync = context;
+      return;
+    }
     warn('ConnectionManager', 'AEAD stream desynced beyond recovery; terminating session');
     let relayRetired = false;
     try {
@@ -1577,7 +1648,18 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       logError('ConnectionManager', 'Failed to tombstone desynced channel:', err);
     }
     if (!this.isSessionWorkCurrent(context)) return;
+    // A disconnect() that is waiting on this channel has nothing left to retire,
+    // also when this tombstone was not confirmed. Only the SDK's own desync
+    // teardown counts: a failed close of the page's own disconnect() does not.
+    if (!relayRetired) this.unconfirmedTeardownsObserved++;
     this.handleSessionTerminated(relayRetired);
+  }
+
+  /** Run the desync teardown that a retirement put off, when it is still due. */
+  private async runDeferredDesync(): Promise<void> {
+    const context = this.deferredDesync;
+    this.deferredDesync = null;
+    if (context && this.isSessionWorkCurrent(context)) await this.teardownDesyncedSession(context);
   }
 
   private async teardownPersistenceFailedSession(
@@ -1878,6 +1960,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
 
   private invalidateSessionWork(): void {
     this.sessionGeneration++;
+    this.deferredDesync = null;
     // Advance the generation before wiping the retired handshake so stale
     // async continuations fail their context check. reset() zeroizes any
     // live ML-KEM secret-key buffer held by a pre-SYNACK KeyExchange.

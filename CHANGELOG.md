@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.4.0] - 2026-11-30
+
+### Added
+
+- `message_gap` provider event with `{ skipped, pendingApprovals }`, emitted when
+  the SDK finds that wallet messages never reached this page. `pendingApprovals`
+  lists the approval-bound requests (`{ id, method }`) that are still pending,
+  including those of an earlier page load (those are listed until the request
+  timeout of 5 minutes has passed). Do not send such a request again:
+  wait for its answer or its `late_response`, and for a transaction check the
+  chain before any new attempt. Accounts and chain may be stale after a gap, since
+  a lost `wallet_info` is not replayed.
+- `ResponseLostError` (exported, with the constant `RESPONSE_LOST_CODE`). Its
+  stable `code` is `'response_lost'`, and it carries `method` and `skipped`. It
+  rejects a read request that is pending when a gap is found, except the request
+  that the revealing message answers. A read is safe to ask again, and the late
+  answer to a rejected read is dropped. An approval-bound request is never
+  rejected for a gap: it stays pending until its answer or its timeout and the
+  queue of approval-bound requests stays blocked behind it, so no second prompt
+  reaches the user. Nothing is resent.
+- `PendingApproval` type.
+
+### Changed
+
+- A message the relay handed to a closing socket (a page reload within about a
+  hundred milliseconds of it, a network that dropped before the relay's ping
+  gave up) no longer ends the session. Such a message desynced the receive
+  counter for good: the next wallet message failed to open, the one after it was
+  the second failure, and the SDK tore the session down. The dApp side now also
+  tries the next 4 numbers when the expected one fails, and continues after the
+  first that opens.
+- `disconnect()` that runs while the SDK ends a desynced session itself resolves
+  in the plain disconnected state. It no longer fails with "Unable to retire the
+  relay channel" for a channel the SDK had already ended, also when the relay did
+  not confirm that tombstone. A desync that is found while `disconnect()` or
+  `newConnection()` is retiring the channel is left to that retirement. When the
+  retirement ends without retiring, the SDK runs the desync teardown so the
+  session does not stay connected. A `disconnect()` whose own close is not
+  confirmed still fails as before.
+- `KeyExchange.decryptMessage` takes an optional second argument, a callback that
+  receives the number of skipped messages. Without it nothing changes for the
+  caller.
+
+### Security
+
+- Receive acceptance rule, dApp side: a ciphertext opens when it authenticates
+  under the expected receive number or under one of the next 4 numbers (`RECV_LOOKAHEAD`),
+  tried in ascending order. A number below the expected one is never tried, so a
+  replayed or reordered-backwards ciphertext stays refused. The nonce and the
+  associated data use the candidate number exactly as the normal path does, a
+  failed attempt changes no state, and the counter moves to the accepted number
+  plus one and is checkpointed before the plaintext is acted on. One failure
+  counts toward the two-failure teardown only after every candidate failed. The
+  wallet side keeps accepting only the expected number. The relay can already
+  drop a message. It can now also make the dApp skip up to 4 messages at a time
+  without ending the session, and the SDK reports each skip.
+
 ## [5.3.0] - 2026-11-30
 
 ### Fixed

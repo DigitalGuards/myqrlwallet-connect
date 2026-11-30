@@ -22,12 +22,14 @@ import { randomUuid } from './crypto/primitives.js';
 import {
   type DisconnectReason,
   type JsonRpcResponse,
+  type PendingApproval,
   type PendingRequest,
   type ProviderEvents,
   type QRLConnectOptions,
   ConnectionStatus,
   SESSION_NOT_RESTORABLE_MESSAGE,
   SessionNotRestorableError,
+  ResponseLostError,
   SessionOwnedByAnotherTabError,
 } from './types.js';
 
@@ -269,7 +271,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   private inflightKey: string;
   private orphanedRequests = new Map<
     string | number,
-    { method: string; expectedChainId?: string | undefined }
+    { method: string; expectedChainId?: string | undefined; ts: number }
   >();
   // Random per-instance prefix keeps request ids unique across page loads.
   // A bare counter restarts at 1 on reload, and the relay buffers messages
@@ -298,6 +300,7 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       this.orphanedRequests.set(rec.id, {
         method: rec.method,
         expectedChainId: rec.expectedChainId,
+        ts: rec.ts,
       });
     }
 
@@ -471,6 +474,10 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       }
     });
 
+    this.connectionManager.on('message_gap', ({ skipped, answeredId }) => {
+      this.handleMessageGap(skipped, answeredId);
+    });
+
     this.connectionManager.on('session_terminated', () => {
       // The wallet terminated the pairing (or a tombstone was observed on
       // join): buffered/in-flight requests can never be answered. Fail them
@@ -589,6 +596,56 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       pending.resolve(response.result);
     } catch (error) {
       pending.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  /**
+   * Wallet messages were lost before the one being dispatched. Any answer that
+   * was pending may have been among them.
+   *
+   * A read request that is pending (the one the revealing message answers
+   * excepted) rejects at once with ResponseLostError: a read is safe to ask
+   * again. An approval-bound request is never rejected here. The wallet may
+   * still be showing its prompt, and asking again would put a second prompt in
+   * front of the user. It stays pending until its answer or its timeout, the
+   * queue of approval-bound requests stays blocked behind it, and the event lists
+   * it so the page can tell the user. The same holds for the in-flight records of
+   * an earlier page load. Nothing is resent.
+   *
+   * The selection happens before any listener runs, so a request that a listener
+   * sends is not rejected. Unlike cancelAllRequests this leaves requestGeneration
+   * and the queue of requests that were never sent alone.
+   */
+  private handleMessageGap(skipped: number, answeredId: string | number | undefined): void {
+    const lostReads: PendingRequest[] = [];
+    const pendingApprovals: PendingApproval[] = [];
+    for (const [id, pending] of this.pendingRequests) {
+      if (id === answeredId) continue;
+      if (classifyRpcMethod(pending.method) === 'restricted') {
+        pendingApprovals.push({ id, method: pending.method });
+      } else {
+        lostReads.push(pending);
+      }
+    }
+    // A record of an earlier page load is listed until its request timeout has
+    // passed, the time its own page would have given up on it. Its answer is
+    // still delivered as a late_response whenever it arrives.
+    const now = Date.now();
+    for (const [id, orphan] of this.orphanedRequests) {
+      if (id !== answeredId && now - orphan.ts <= REQUEST_TIMEOUT_MS) {
+        pendingApprovals.push({ id, method: orphan.method });
+      }
+    }
+    try {
+      this.emit('message_gap', { skipped, pendingApprovals });
+    } catch (err) {
+      warn('Provider', `message_gap listener failed: ${String(err)}`);
+    }
+    for (const pending of lostReads) {
+      // A listener may have settled or cancelled it in the meantime.
+      if (this.pendingRequests.get(pending.id) !== pending) continue;
+      this.pendingRequests.delete(pending.id);
+      pending.reject(new ResponseLostError(pending.method, skipped));
     }
   }
 

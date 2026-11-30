@@ -414,6 +414,310 @@ describe('ConnectionManager desync teardown', () => {
     await expect(cm.ensureChannelJoined()).resolves.toBe(false);
   });
 
+  describe('lost wallet messages', () => {
+    function stubStorageWithOrder(order: string[]): void {
+      const values = new Map<string, string>();
+      vi.stubGlobal('localStorage', {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          order.push('persist');
+          values.set(key, value);
+        },
+        removeItem: (key: string) => values.delete(key),
+      });
+      vi.stubGlobal('navigator', { locks: fakeLockManager() });
+    }
+
+    it('announces a skipped number after the counter checkpoint and before the dispatch, and only then', async () => {
+      const order: string[] = [];
+      stubStorageWithOrder(order);
+      const { cm, socket, kex } = await pairedManager();
+      kex.exportPersisted.mockResolvedValue({ ...PERSISTED_KEX });
+      const response = (id: string): string =>
+        JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id, result: '0x1' });
+      kex.decryptMessage
+        .mockResolvedValueOnce(response('req-1'))
+        .mockImplementationOnce((_ciphertext, onSkipped) => {
+          onSkipped?.(2);
+          return Promise.resolve(response('req-7'));
+        });
+      order.length = 0;
+      cm.on('message_gap', (gap) =>
+        order.push(`gap:${gap.skipped}:${String(gap.answeredId)}`)
+      );
+      cm.on('jsonrpc_response', (r) => order.push(`response:${String(r.id)}`));
+
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+
+      await vi.waitFor(() => {
+        expect(order).toContain('response:req-7');
+      });
+      // No gap for the first message. For the second: the checkpoint, the
+      // announcement naming the answered request, then the dispatch.
+      expect(order).toEqual([
+        'persist',
+        'response:req-1',
+        'persist',
+        'gap:2:req-7',
+        'response:req-7',
+      ]);
+    });
+
+    it('still dispatches a message when a gap listener throws, and announces an unparsable one', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage
+        .mockImplementationOnce((_ciphertext, onSkipped) => {
+          onSkipped?.(1);
+          return Promise.resolve(
+            JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id: 'req-1', result: '0x1' })
+          );
+        })
+        .mockImplementationOnce((_ciphertext, onSkipped) => {
+          onSkipped?.(1);
+          return Promise.resolve('not json');
+        });
+      const responded = vi.fn();
+      const gap = vi.fn(() => {
+        throw new Error('listener bug');
+      });
+      cm.on('jsonrpc_response', responded);
+      cm.on('message_gap', gap);
+
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+
+      await vi.waitFor(() => {
+        expect(gap).toHaveBeenCalledTimes(2);
+      });
+      expect(responded).toHaveBeenCalledOnce();
+    });
+
+    it('lets a wallet terminate end the session without a gap announcement', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage
+        .mockImplementationOnce((_ciphertext, onSkipped) => {
+          onSkipped?.(1);
+          return Promise.resolve(
+            JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id: 'req-1', result: '0x1' })
+          );
+        })
+        .mockImplementationOnce((_ciphertext, onSkipped) => {
+          onSkipped?.(1);
+          return Promise.resolve(JSON.stringify({ type: 'terminate' }));
+        });
+      const gap = vi.fn();
+      const terminated = vi.fn();
+      cm.on('message_gap', gap);
+      cm.on('session_terminated', terminated);
+
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+
+      await vi.waitFor(() => {
+        expect(terminated).toHaveBeenCalledOnce();
+      });
+      expect(gap).toHaveBeenCalledOnce();
+    });
+
+    it('counts a failure only when the open failed, and a success after a gap resets the count', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      const terminated = vi.fn();
+      const gap = vi.fn();
+      cm.on('session_terminated', terminated);
+      cm.on('message_gap', gap);
+      kex.decryptMessage
+        .mockRejectedValueOnce(new Error('AEAD tag failed'))
+        .mockImplementationOnce((_ciphertext, onSkipped) => {
+          onSkipped?.(1);
+          return Promise.resolve(
+            JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id: 'req-2', result: '0x1' })
+          );
+        })
+        .mockRejectedValueOnce(new Error('AEAD tag failed'));
+
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledTimes(3);
+      });
+      await vi.waitFor(() => {
+        expect(gap).toHaveBeenCalledOnce();
+      });
+      // One failure, a success, one failure: never two in a row.
+      expect(terminated).not.toHaveBeenCalled();
+      expect(cm.isPaired()).toBe(true);
+    });
+  });
+
+  describe('disconnect while the library tears a session down', () => {
+    it('resolves in the plain disconnected state when the tombstone is not confirmed', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockRejectedValue(new Error('AEAD tag failed'));
+      // The tombstone flush is still in flight when the page disconnects, and
+      // it ends unconfirmed (the socket dropped before the relay answered).
+      let finishClose: (confirmed: boolean) => void = () => undefined;
+      socket.closeChannel.mockImplementationOnce(() => {
+        socket.channelId = null;
+        return new Promise<boolean>((resolve) => {
+          finishClose = resolve;
+        });
+      });
+      // A join on a socket that disconnects before the relay answers rejects.
+      let rejectJoin: (error: Error) => void = () => undefined;
+      socket.joinChannel.mockImplementationOnce(
+        () =>
+          new Promise<JoinResult>((_resolve, reject) => {
+            rejectJoin = reject;
+          })
+      );
+      socket.disconnect.mockImplementation(() => {
+        socket.connected = false;
+        socket.channelId = null;
+        rejectJoin(new Error('Socket disconnected before join completed'));
+      });
+      const terminated = vi.fn();
+      cm.on('session_terminated', terminated);
+
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+      await vi.waitFor(() => {
+        expect(socket.closeChannel).toHaveBeenCalledOnce();
+      });
+
+      const disconnecting = cm.disconnect();
+      await vi.waitFor(() => {
+        expect(socket.joinChannel).toHaveBeenCalled();
+      });
+      finishClose(false);
+
+      await expect(disconnecting).resolves.toBeUndefined();
+      expect(terminated).toHaveBeenCalledOnce();
+      expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+      expect(cm.isPaired()).toBe(false);
+    });
+
+    /** The real SocketClient returns false when no channel is left to close. */
+    function faithfulClose(socket: MockSocketClient, answer: () => Promise<boolean>): void {
+      socket.closeChannel.mockImplementation(() => {
+        const hadChannel = socket.channelId !== null;
+        socket.channelId = null;
+        return hadChannel ? answer() : Promise.resolve(false);
+      });
+    }
+
+    it('ends cleanly when the wallet goodbye is the second failed open while the TERMINATE is flushing', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockRejectedValue(new Error('AEAD tag failed'));
+      faithfulClose(socket, () => Promise.resolve(true));
+      // The dApp TERMINATE waits for the relay acknowledgement.
+      let acknowledge: () => void = () => undefined;
+      socket.sendMessage.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            acknowledge = () => {
+              resolve({ success: true, buffered: false });
+            };
+          })
+      );
+
+      const disconnecting = cm.disconnect();
+      await vi.waitFor(() => {
+        expect(socket.sendMessage).toHaveBeenCalled();
+      });
+      // The wallet's goodbye and one more frame cannot be opened.
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledTimes(2);
+      });
+      acknowledge();
+
+      await expect(disconnecting).resolves.toBeUndefined();
+      // The retirement owns the close; the teardown leaves the channel to it.
+      expect(socket.closeChannel).toHaveBeenCalledOnce();
+      expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+      expect(cm.isPaired()).toBe(false);
+    });
+
+    it('still fails a disconnect() whose own close is not confirmed, as before', async () => {
+      const { cm, socket } = await pairedManager();
+      faithfulClose(socket, () => Promise.resolve(false));
+
+      await expect(cm.disconnect()).rejects.toThrow('Unable to retire the relay channel');
+      expect(cm.isPaired()).toBe(true);
+    });
+
+    it('runs the desync teardown that a failed retirement put off', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockRejectedValue(new Error('AEAD tag failed'));
+      faithfulClose(socket, () => Promise.resolve(false));
+      let acknowledge: () => void = () => undefined;
+      socket.sendMessage.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            acknowledge = () => {
+              resolve({ success: true, buffered: false });
+            };
+          })
+      );
+      const terminated = vi.fn();
+      cm.on('session_terminated', terminated);
+
+      const disconnecting = cm.disconnect();
+      const outcome = disconnecting.then(
+        () => null,
+        (err: unknown) => err
+      );
+      await vi.waitFor(() => {
+        expect(socket.sendMessage).toHaveBeenCalled();
+      });
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledTimes(2);
+      });
+      acknowledge();
+
+      // The retirement cannot confirm its close and throws. The session known to
+      // be desynced must not stay alive and connected.
+      expect(await outcome).toMatchObject({ message: 'Unable to retire the relay channel' });
+      expect(terminated).toHaveBeenCalledOnce();
+      expect(cm.isPaired()).toBe(false);
+      expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+    });
+
+    it('ends cleanly when two failed opens arrive while the disconnect close is in flight', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockRejectedValue(new Error('AEAD tag failed'));
+      let finishClose: (confirmed: boolean) => void = () => undefined;
+      faithfulClose(
+        socket,
+        () =>
+          new Promise<boolean>((resolve) => {
+            finishClose = resolve;
+          })
+      );
+
+      const disconnecting = cm.disconnect();
+      await vi.waitFor(() => {
+        expect(socket.closeChannel).toHaveBeenCalled();
+      });
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledTimes(2);
+      });
+      finishClose(true);
+
+      await expect(disconnecting).resolves.toBeUndefined();
+      expect(socket.closeChannel).toHaveBeenCalledOnce();
+      expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+    });
+  });
+
   it('zeroizes an abandoned pre-handshake key exchange on reset', async () => {
     const cm = new ConnectionManager({
       dappMetadata: { name: 'Reset handshake', url: 'https://reset.invalid' },

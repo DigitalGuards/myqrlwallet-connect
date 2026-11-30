@@ -162,6 +162,38 @@ export class SessionNotRestorableError extends Error {
   }
 }
 
+/** Stable `code` of `ResponseLostError`. */
+export const RESPONSE_LOST_CODE = 'response_lost';
+
+/**
+ * Rejects a read request that was pending when the SDK found that wallet
+ * messages never reached this page (see the `message_gap` event). The answer
+ * may have been among them. A read is safe to ask again. Approval-bound requests
+ * are never rejected for a gap. Match on `code`.
+ */
+export class ResponseLostError extends Error {
+  readonly code = RESPONSE_LOST_CODE;
+  /** The RPC method of the rejected request. */
+  readonly method: string;
+  /** How many wallet messages were skipped. */
+  readonly skipped: number;
+
+  constructor(method: string, skipped: number) {
+    super(
+      `The answer to ${method} may have been lost: ${skipped} wallet message(s) never reached this page. It is safe to ask again.`
+    );
+    this.name = 'ResponseLostError';
+    this.method = method;
+    this.skipped = skipped;
+  }
+}
+
+/** An approval-bound request that is still pending when a gap is found. */
+export interface PendingApproval {
+  id: string | number;
+  method: string;
+}
+
 export interface ProviderEvents {
   connect: (info: { chainId: string }) => void;
   disconnect: (error: { code: number; message: string; reason?: DisconnectReason }) => void;
@@ -170,6 +202,17 @@ export interface ProviderEvents {
   message: (message: { type: string; data: unknown }) => void;
   statusChanged: (status: ConnectionStatus) => void;
   late_response: (payload: LateResponse) => void;
+  /**
+   * `skipped` wallet messages never reached this page (the relay handed them to
+   * a socket that was closing). The session keeps working. Pending read requests
+   * reject with `ResponseLostError`. `pendingApprovals` lists the approval-bound
+   * requests that are still pending (including those of an earlier page load):
+   * do not send such a request again. Wait for its answer or its `late_response`,
+   * and for a transaction check the chain before any new attempt. A wallet_info
+   * or chain change among the lost messages is not replayed, so accounts and
+   * chain may be stale.
+   */
+  message_gap: (gap: { skipped: number; pendingApprovals: PendingApproval[] }) => void;
 }
 
 /** JSON-RPC request */

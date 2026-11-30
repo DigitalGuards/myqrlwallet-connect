@@ -7,6 +7,7 @@ export { SocketClient, RelayJoinRefusedError, type RelayJoinRefusalCode } from '
 export {
   type DAppMetadata,
   type DAppSession,
+  type PendingApproval,
   type PendingRequest,
   type JsonRpcRequest,
   type JsonRpcResponse,
@@ -30,6 +31,8 @@ export {
   type QrlTypedDataPayload,
   ConnectionStatus,
   SessionNotRestorableError,
+  ResponseLostError,
+  RESPONSE_LOST_CODE,
   SessionOwnedByAnotherTabError,
   KeyExchangeMessageType,
   MessageType,

@@ -1,7 +1,7 @@
 import { describe, it, expect, assert, vi, beforeEach, afterEach } from 'vitest';
 import EventEmitter from 'eventemitter3';
-import { ConnectionStatus } from '../src/types.js';
-import { isCurrentQrlAddress } from '../src/config.js';
+import { ConnectionStatus, ResponseLostError } from '../src/types.js';
+import { isCurrentQrlAddress, REQUEST_TIMEOUT_MS } from '../src/config.js';
 import type { ConnectionManager } from '../src/ConnectionManager.js';
 import { at } from './helpers.js';
 
@@ -34,7 +34,6 @@ class MockConnectionManager extends EventEmitter {
   walletPresent = false;
   reason: 'session_not_restorable' | 'wallet_away' | 'owned_by_another_tab' | null = null;
   resume = vi.fn();
-
   getDisconnectReason() {
     return this.reason;
   }
@@ -85,7 +84,7 @@ vi.mock('../src/ConnectionManager.js', () => ({
 }));
 
 import { QRLConnectProvider } from '../src/QRLConnectProvider.js';
-import type { ProviderEvents, QRLConnectOptions } from '../src/types.js';
+import type { LateResponse, ProviderEvents, QRLConnectOptions } from '../src/types.js';
 
 describe('QRLConnectProvider', () => {
   let provider: QRLConnectProvider;
@@ -1459,6 +1458,232 @@ describe('QRLConnectProvider', () => {
 
       finishDisconnect();
       await disconnect;
+    });
+  });
+
+  describe('wallet messages lost before this page', () => {
+    const INFLIGHT_KEY = '@qrlwallet/connect:session:inflight';
+    const TX_PARAMS = [{ from: authorizedAccount, to: recipientAccount, value: '0x0' }];
+    let store: Map<string, string>;
+
+    beforeEach(() => {
+      store = new Map();
+      vi.stubGlobal('localStorage', {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, v);
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+      });
+      mockCM.status = ConnectionStatus.CONNECTED;
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    function gap(skipped: number, answeredId?: string | number): void {
+      mockCM.emit('message_gap', { skipped, answeredId });
+    }
+
+    async function settled(promise: Promise<unknown>): Promise<unknown> {
+      return promise.then(
+        () => null,
+        (err: unknown) => err
+      );
+    }
+
+    async function sent(count: number): Promise<void> {
+      await vi.waitFor(() => {
+        expect(mockCM.sendJsonRpc).toHaveBeenCalledTimes(count);
+      });
+    }
+
+    it('rejects a pending read with a typed error and emits message_gap once', async () => {
+      const onGap = vi.fn();
+      provider.on('message_gap', onGap);
+      const outcome = settled(provider.request({ method: 'qrl_blockNumber' }));
+      await sent(1);
+
+      gap(2);
+
+      const err = await outcome;
+      expect(err).toBeInstanceOf(ResponseLostError);
+      assert(err instanceof ResponseLostError);
+      expect(err.code).toBe('response_lost');
+      expect(err.method).toBe('qrl_blockNumber');
+      expect(err.skipped).toBe(2);
+      expect(err.message).toContain('safe to ask again');
+      expect(onGap).toHaveBeenCalledExactlyOnceWith({ skipped: 2, pendingApprovals: [] });
+    });
+
+    it('keeps the read that the revealing message answers', async () => {
+      const lost = settled(provider.request({ method: 'qrl_blockNumber' }));
+      const answered = provider.request({ method: 'qrl_gasPrice' });
+      await sent(2);
+      const second = at(mockCM.sendJsonRpc.mock.calls, 1)[0];
+
+      gap(1, second.id);
+      mockCM.emit('jsonrpc_response', { jsonrpc: '2.0', id: second.id, result: '0x1' });
+
+      await expect(answered).resolves.toBe('0x1');
+      expect(await lost).toBeInstanceOf(ResponseLostError);
+    });
+
+    it('drops a late answer to a rejected read and leaves a later read alone', async () => {
+      const lostOutcome = settled(provider.request({ method: 'qrl_blockNumber' }));
+      await sent(1);
+      const sentLost = at(mockCM.sendJsonRpc.mock.calls, 0)[0];
+      gap(3);
+      expect(await lostOutcome).toBeInstanceOf(ResponseLostError);
+
+      const after = provider.request({ method: 'qrl_gasPrice' });
+      await sent(2);
+      const sentAfter = at(mockCM.sendJsonRpc.mock.calls, 1)[0];
+      const late = vi.fn();
+      provider.on('late_response', late);
+      mockCM.emit('jsonrpc_response', { jsonrpc: '2.0', id: sentLost.id, result: '0x9' });
+      mockCM.emit('jsonrpc_response', { jsonrpc: '2.0', id: sentAfter.id, result: '0x2' });
+
+      await expect(after).resolves.toBe('0x2');
+      expect(late).not.toHaveBeenCalled();
+    });
+
+    it('never rejects a pending approval, lists it, and still resolves it with its answer', async () => {
+      const onGap = vi.fn();
+      provider.on('message_gap', onGap);
+      const tx = provider.request({ method: 'qrl_sendTransaction', params: TX_PARAMS });
+      const settledTx = vi.fn();
+      void tx.then(settledTx, settledTx);
+      await sent(1);
+      const sentTx = at(mockCM.sendJsonRpc.mock.calls, 0)[0];
+
+      gap(1);
+      await Promise.resolve();
+
+      expect(settledTx).not.toHaveBeenCalled();
+      expect(onGap).toHaveBeenCalledExactlyOnceWith({
+        skipped: 1,
+        pendingApprovals: [{ id: sentTx.id, method: 'qrl_sendTransaction' }],
+      });
+      mockCM.emit('jsonrpc_response', { jsonrpc: '2.0', id: sentTx.id, result: '0xhash' });
+      await expect(tx).resolves.toBe('0xhash');
+    });
+
+    it('keeps the approval queue blocked behind a pending approval', async () => {
+      const first = provider.request({ method: 'qrl_sendTransaction', params: TX_PARAMS });
+      const second = provider.request({ method: 'qrl_sendTransaction', params: TX_PARAMS });
+      await sent(1);
+      const sentFirst = at(mockCM.sendJsonRpc.mock.calls, 0)[0];
+
+      gap(1);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(mockCM.sendJsonRpc).toHaveBeenCalledTimes(1);
+
+      mockCM.emit('jsonrpc_response', { jsonrpc: '2.0', id: sentFirst.id, result: '0x1' });
+      await expect(first).resolves.toBe('0x1');
+      await sent(2);
+      const sentSecond = at(mockCM.sendJsonRpc.mock.calls, 1)[0];
+      mockCM.emit('jsonrpc_response', { jsonrpc: '2.0', id: sentSecond.id, result: '0x2' });
+      await expect(second).resolves.toBe('0x2');
+    });
+
+    it('lists the in-flight records of an earlier page load and still delivers their answer', async () => {
+      store.set(
+        INFLIGHT_KEY,
+        JSON.stringify([
+          { id: 'old-1', method: 'qrl_sendTransaction', ts: Date.now() },
+          { id: 'old-2', method: 'qrl_signMessage', ts: Date.now() },
+        ])
+      );
+      const reloaded = new QRLConnectProvider(defaultOptions);
+      const reloadedCM = latestMockCM;
+      const late = vi.fn<(payload: LateResponse) => void>();
+      const onGap = vi.fn();
+      reloaded.on('late_response', late);
+      reloaded.on('message_gap', onGap);
+
+      reloadedCM.emit('message_gap', { skipped: 1, answeredId: 'old-2' });
+
+      expect(onGap).toHaveBeenCalledExactlyOnceWith({
+        skipped: 1,
+        pendingApprovals: [{ id: 'old-1', method: 'qrl_sendTransaction' }],
+      });
+      expect(late).not.toHaveBeenCalled();
+      reloadedCM.emit('jsonrpc_response', { jsonrpc: '2.0', id: 'old-1', result: '0xhash' });
+      expect(late).toHaveBeenCalledExactlyOnceWith({
+        id: 'old-1',
+        method: 'qrl_sendTransaction',
+        result: '0xhash',
+      });
+      await reloaded.disconnect();
+    });
+
+    it('stops listing a record of an earlier page load after the request timeout, and still delivers its answer', async () => {
+      vi.useFakeTimers();
+      try {
+        store.set(
+          INFLIGHT_KEY,
+          JSON.stringify([{ id: 'old-1', method: 'qrl_sendTransaction', ts: Date.now() }])
+        );
+        const reloaded = new QRLConnectProvider(defaultOptions);
+        const reloadedCM = latestMockCM;
+        const onGap = vi.fn();
+        const late = vi.fn<(payload: LateResponse) => void>();
+        reloaded.on('message_gap', onGap);
+        reloaded.on('late_response', late);
+
+        reloadedCM.emit('message_gap', { skipped: 1, answeredId: undefined });
+        expect(at(onGap.mock.calls, 0)[0]).toEqual({
+          skipped: 1,
+          pendingApprovals: [{ id: 'old-1', method: 'qrl_sendTransaction' }],
+        });
+
+        vi.advanceTimersByTime(REQUEST_TIMEOUT_MS + 1000);
+        reloadedCM.emit('message_gap', { skipped: 1, answeredId: undefined });
+        expect(at(onGap.mock.calls, 1)[0]).toEqual({ skipped: 1, pendingApprovals: [] });
+
+        reloadedCM.emit('jsonrpc_response', { jsonrpc: '2.0', id: 'old-1', result: '0xhash' });
+        expect(late).toHaveBeenCalledExactlyOnceWith({
+          id: 'old-1',
+          method: 'qrl_sendTransaction',
+          result: '0xhash',
+        });
+        await reloaded.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('survives a throwing message_gap listener and still rejects the pending read', async () => {
+      provider.on('message_gap', () => {
+        throw new Error('listener bug');
+      });
+      const outcome = settled(provider.request({ method: 'qrl_blockNumber' }));
+      await sent(1);
+
+      gap(1);
+
+      expect(await outcome).toBeInstanceOf(ResponseLostError);
+    });
+
+    it('does not reject a read that a message_gap listener sends', async () => {
+      const outcome = settled(provider.request({ method: 'qrl_blockNumber' }));
+      await sent(1);
+      let fresh: Promise<unknown> | null = null;
+      provider.on('message_gap', () => {
+        fresh = provider.request({ method: 'qrl_gasPrice' });
+      });
+
+      gap(1);
+      expect(await outcome).toBeInstanceOf(ResponseLostError);
+      await sent(2);
+      const second = at(mockCM.sendJsonRpc.mock.calls, 1)[0];
+      mockCM.emit('jsonrpc_response', { jsonrpc: '2.0', id: second.id, result: '0x3' });
+
+      await expect(fresh).resolves.toBe('0x3');
     });
   });
 
