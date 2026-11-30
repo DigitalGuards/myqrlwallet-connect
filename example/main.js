@@ -444,6 +444,19 @@ const relayFlow = createRelayFlow({
     syncApprovalWallet: (...args) => syncApprovalWallet(...args),
     walletRequest: (...args) => walletRequest(...args),
     accountForDisplay: (...args) => accountForDisplay(...args),
+    accountListForDisplay: (...args) => accountListForDisplay(...args),
+    clearAccount: () => {
+      // Only the account leaves the page. The active wallet stays, so the next
+      // pairing can still ask for an account.
+      endPending();
+      connectedAccount = null;
+      connectedChainId = null;
+      accountInfo.classList.add('hidden');
+      btnSend.disabled = true;
+      btnSign.disabled = true;
+      btnSignTyped.disabled = true;
+      btnRpc.disabled = true;
+    },
     showQR: (...args) => showQR(...args),
     showMobileFallback: (...args) => showMobileFallback(...args),
     tryOpenMobileDeepLink: (...args) => tryOpenMobileDeepLink(...args),
@@ -463,14 +476,7 @@ const relayFlow = createRelayFlow({
   },
 });
 const { retireRelaySession } = relayFlow;
-qrl.on('connect', (info) => relayFlow.onConnect(info));
-qrl.on('disconnect', (event) => relayFlow.onDisconnect(event));
-
-qrl.on('accountsChanged', (accounts) => {
-  if (activeProvider !== qrl) return;
-  log(`Accounts: ${accountListForDisplay(accounts)}`, 'success', accounts.join(', '));
-  showConnectedUI(accounts, activeProviderInfo);
-});
+relayFlow.attach();
 
 qrl.on('chainChanged', (chainId) => {
   if (activeProvider !== qrl) return;

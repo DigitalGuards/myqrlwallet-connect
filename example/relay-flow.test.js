@@ -85,6 +85,13 @@ class FakeManager extends EventEmitter {
     this.sent.push(request);
     return Promise.resolve();
   }
+  /** The wallet ends the pairing: the account goes first, then the disconnect. */
+  walletEnds() {
+    this.accounts = [];
+    this.emit('accounts_changed', []);
+    this.stored = false;
+    this.setStatus('disconnected');
+  }
   /** The wallet scans the QR and the handshake completes. */
   walletPairs() {
     this.setStatus('key_exchange');
@@ -117,7 +124,13 @@ function setup() {
     autoReconnect: false,
     announceProvider: false,
   });
-  const page = { active: null, info: null };
+  const page = {
+    active: null,
+    info: null,
+    account: null,
+    disconnectOffered: false,
+    pickerShown: false,
+  };
   const calls = [];
   const ui = {
     log: vi.fn(),
@@ -127,10 +140,28 @@ function setup() {
       // Like the page: a disconnected page has no active wallet.
       page.active = null;
       page.info = null;
+      page.account = null;
+      page.disconnectOffered = false;
+      page.pickerShown = true;
       calls.push('showDisconnectedUI');
     }),
     hidePicker: vi.fn(),
-    showConnectedUI: vi.fn(),
+    // Like the page: anything but exactly one address is an invalid wallet
+    // answer and resets the page.
+    showConnectedUI: vi.fn((accounts) => {
+      if (!Array.isArray(accounts) || accounts.length !== 1) {
+        ui.showDisconnectedUI();
+        return;
+      }
+      page.account = accounts[0];
+      page.disconnectOffered = true;
+      page.pickerShown = false;
+    }),
+    clearAccount: vi.fn(() => {
+      page.account = null;
+      calls.push('clearAccount');
+    }),
+    accountListForDisplay: (accounts) => accounts.join(', '),
     syncApprovalWallet: vi.fn(),
     walletRequest: vi.fn((provider, args) => {
       calls.push(`walletRequest ${args.method}`);
@@ -156,12 +187,7 @@ function setup() {
     getActiveInfo: () => page.info,
     ui,
   });
-  qrl.on('connect', (info) => {
-    flow.onConnect(info);
-  });
-  qrl.on('disconnect', (event) => {
-    void flow.onDisconnect(event);
-  });
+  flow.attach();
   return { qrl, flow, ui, page, calls };
 }
 
@@ -257,6 +283,48 @@ describe('example relay flow, driven through the real provider', () => {
       expect(ui.showQR).toHaveBeenCalledTimes(1);
     });
     expect(calls).toContain('showDisconnectedUI');
+  });
+
+  it('the account the provider clears during New Connection leaves the active wallet alone', async () => {
+    const { flow, ui, page, qrl } = connectedPage();
+    page.account = ACCOUNT;
+
+    await flow.newConnection();
+
+    expect(page.active).toBe(qrl);
+    expect(page.pickerShown).toBe(false);
+    expect(ui.showConnectedUI).not.toHaveBeenCalledWith([], expect.anything());
+    manager.walletPairs();
+    await answerAccountRequest();
+    await vi.waitFor(() => {
+      expect(page.account).toBe(ACCOUNT);
+    });
+    // Disconnect is offered once the new account is on the page.
+    expect(page.disconnectOffered).toBe(true);
+    expect(page.active).toBe(qrl);
+  });
+
+  it('a wallet-initiated disconnect of a session with an account regenerates the QR and takes the account off the page', async () => {
+    const { ui, page, calls, qrl } = connectedPage();
+    page.account = ACCOUNT;
+
+    manager.walletEnds();
+
+    await vi.waitFor(() => {
+      expect(ui.showQR).toHaveBeenCalledTimes(1);
+    });
+    expect(calls).toContain('clearAccount');
+    expect(page.account).toBeNull();
+    expect(page.active).toBe(qrl);
+    expect(page.pickerShown).toBe(true);
+  });
+
+  it('an invalid account list still resets the page', () => {
+    const { page } = connectedPage();
+
+    manager.emit('accounts_changed', [ACCOUNT, ACCOUNT]);
+
+    expect(page.active).toBeNull();
   });
 
   it('keeps no flag after a failed call: a later wallet-initiated disconnect is handled', async () => {

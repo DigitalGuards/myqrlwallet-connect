@@ -178,6 +178,33 @@ export function createRelayFlow({
     }
   }
 
+  /**
+   * The provider clears the authorized account whenever it ends a pairing: in
+   * its own reset (inside newConnection or getConnectionURI) and just before the
+   * disconnect of a pairing the wallet ended. An empty list therefore says the
+   * account is gone and nothing more. It must not reset the page: that would
+   * drop the active wallet, and the account request of the next pairing (and the
+   * regenerated QR after a wallet-ended pairing) would find nobody to act for.
+   */
+  function onAccountsChanged(accounts) {
+    if (getActive() !== qrl) return;
+    if (Array.isArray(accounts) && accounts.length === 0) {
+      if (ownCalls > 0) return;
+      ui.log('Accounts: none', 'info');
+      ui.clearAccount();
+      return;
+    }
+    ui.log(`Accounts: ${ui.accountListForDisplay(accounts)}`, 'success', accounts.join(', '));
+    ui.showConnectedUI(accounts, getActiveInfo());
+  }
+
+  /** Wire every provider event this flow owns. */
+  function attach() {
+    qrl.on('connect', onConnect);
+    qrl.on('disconnect', onDisconnect);
+    qrl.on('accountsChanged', onAccountsChanged);
+  }
+
   async function connectViaRelay(detail) {
     setActive(qrl, detail.info);
     ui.syncApprovalWallet(detail.info);
@@ -221,8 +248,10 @@ export function createRelayFlow({
   }
 
   return {
+    attach,
     onConnect,
     onDisconnect,
+    onAccountsChanged,
     connectViaRelay,
     newConnection,
     retireRelaySession,
