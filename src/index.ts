@@ -30,6 +30,8 @@ export {
   type QrlTypedDataPayload,
   ConnectionStatus,
   SessionNotRestorableError,
+  ResponseLostError,
+  RESPONSE_LOST_CODE,
   SessionOwnedByAnotherTabError,
   KeyExchangeMessageType,
   MessageType,

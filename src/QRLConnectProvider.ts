@@ -28,6 +28,8 @@ import {
   ConnectionStatus,
   SESSION_NOT_RESTORABLE_MESSAGE,
   SessionNotRestorableError,
+  ResponseLostError,
+  RESPONSE_LOST_CODE,
   SessionOwnedByAnotherTabError,
 } from './types.js';
 
@@ -471,6 +473,10 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
       }
     });
 
+    this.connectionManager.on('message_gap', ({ skipped, answeredId }) => {
+      this.handleMessageGap(skipped, answeredId);
+    });
+
     this.connectionManager.on('session_terminated', () => {
       // The wallet terminated the pairing (or a tombstone was observed on
       // join): buffered/in-flight requests can never be answered. Fail them
@@ -590,6 +596,39 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
     } catch (error) {
       pending.reject(error instanceof Error ? error : new Error(String(error)));
     }
+  }
+
+  /**
+   * Wallet messages were lost before the one being dispatched. The answer to any
+   * request already sent may have been among them, so each one except the request
+   * this message answers fails now with a typed error, and the page decides
+   * whether to ask again. Requests sent from now on are unaffected. Nothing is
+   * resent. This runs synchronously, so no request can slip in between the
+   * snapshot and the rejections. Unlike cancelAllRequests it leaves
+   * requestGeneration and the queue of requests that were never sent alone.
+   */
+  private handleMessageGap(skipped: number, answeredId: string | number | undefined): void {
+    const lost = [...this.pendingRequests].filter(([id]) => id !== answeredId);
+    for (const [id, pending] of lost) {
+      this.pendingRequests.delete(id);
+      pending.reject(new ResponseLostError(pending.method, skipped));
+    }
+    // Requests of an earlier page load have no awaiting promise. Their answer
+    // would have arrived as a late_response, so the loss is reported the same way.
+    for (const [id, orphan] of [...this.orphanedRequests]) {
+      if (id === answeredId) continue;
+      this.settleInflight(id);
+      this.emit('late_response', {
+        id,
+        method: orphan.method,
+        error: {
+          code: -32000,
+          message: new ResponseLostError(orphan.method, skipped).message,
+          data: { reason: RESPONSE_LOST_CODE, skipped },
+        },
+      });
+    }
+    this.emit('message_gap', { skipped });
   }
 
   private cancelAllRequests(error: Error): void {

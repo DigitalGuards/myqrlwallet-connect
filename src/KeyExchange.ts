@@ -50,6 +50,17 @@ const HELLO_WALLET = textEncoder.encode('hello/wallet/v1');
 const HELLO_DAPP = textEncoder.encode('hello/dapp/v1');
 const AES_GCM_TAG_LEN = 16;
 
+/**
+ * How many wallet messages the dApp side may lose in a row and still read the
+ * next one. A message the relay hands to a socket that is closing (a page
+ * reload, a dropped network) is gone for good, and the usual burst is a
+ * response plus a following wallet_info or chain notification. 4 covers such a
+ * burst. Every extra number is one more AES-GCM verification for a junk
+ * ciphertext and one more number the relay can make the dApp skip, so the bound
+ * stays small.
+ */
+export const RECV_LOOKAHEAD = 4;
+
 export const SYNACK_C0_LEN = HELLO_WALLET.length + AES_GCM_TAG_LEN;
 export const ACK_C1_LEN = HELLO_DAPP.length + AES_GCM_TAG_LEN;
 
@@ -403,7 +414,8 @@ export class KeyExchange extends EventEmitter<KeyExchangeEvents> {
     // an interleaving window where two concurrent encrypts read the same seq
     // and seal two plaintexts under the same AES-GCM nonce. With the sync
     // reservation the worst concurrent case is out-of-order completion,
-    // which the receiver's contiguous-seq check drops (fail closed).
+    // which the receiver refuses once it has moved past that number (fail
+    // closed).
     // ConnectionManager additionally serializes sends on an outbound queue
     // so ordering is preserved end-to-end.
     if (session.sendSeq >= Number.MAX_SAFE_INTEGER) {
@@ -422,25 +434,66 @@ export class KeyExchange extends EventEmitter<KeyExchangeEvents> {
     }
   }
 
-  /** Decrypt a base64 ciphertext from the counterparty. */
-  async decryptMessage(b64: string): Promise<string> {
+  /**
+   * Decrypt a base64 ciphertext from the counterparty.
+   *
+   * The dApp side (originator) accepts the expected receive number and, when
+   * that open fails, the next RECV_LOOKAHEAD numbers in ascending order. The
+   * wallet side is strict: only the expected number. A candidate never lies
+   * below the expected number, so an old ciphertext stays refused. A failed
+   * open changes no state. On success the counter moves to the accepted number
+   * plus one, and `onSkipped` receives how many numbers were passed over
+   * (only when that is more than zero). Those messages are lost for good.
+   */
+  async decryptMessage(b64: string, onSkipped?: (skipped: number) => void): Promise<string> {
     const session = this.session;
     const generation = this.stateGeneration;
     if (!session) {
       throw new Error('KeyExchange: cannot decrypt - session not established');
     }
-    if (session.recvSeq >= Number.MAX_SAFE_INTEGER) {
+    const first = session.recvSeq;
+    if (first >= Number.MAX_SAFE_INTEGER) {
       throw new Error('KeyExchange: receive counter exhausted');
     }
     const ct = fromBase64(b64);
+    // The accepted number is committed as recvSeq = accepted + 1, which must
+    // stay a safe integer, and BigInt(seq) in the nonce must stay exact.
+    const last = this.isOriginator
+      ? Math.min(first + RECV_LOOKAHEAD, Number.MAX_SAFE_INTEGER - 1)
+      : first;
     let pt: Uint8Array | null = null;
     try {
-      pt = await open(session.key, session.recvDir, session.recvSeq, session.htx, ct);
+      let accepted = first;
+      let firstError: unknown;
+      for (let seq = first; seq <= last; seq++) {
+        try {
+          pt = await open(session.key, session.recvDir, seq, session.htx, ct);
+          accepted = seq;
+          break;
+        } catch (err) {
+          if (seq === first) firstError = err;
+        }
+        if (this.stateGeneration !== generation || this.session !== session) {
+          throw new Error('KeyExchange: session changed while decrypting');
+        }
+      }
+      if (!pt) {
+        throw firstError instanceof Error ? firstError : new Error('KeyExchange: AEAD open failed');
+      }
       if (this.stateGeneration !== generation || this.session !== session) {
         throw new Error('KeyExchange: session changed while decrypting');
       }
-      session.recvSeq++;
-      return textDecoder.decode(pt);
+      // Another decrypt may have advanced the counter while this one awaited.
+      // Commit only a number that is still ahead of it, and assign instead of
+      // incrementing so the counter can never move backwards.
+      if (accepted < session.recvSeq) {
+        throw new Error('KeyExchange: receive counter moved past this message');
+      }
+      const skipped = accepted - session.recvSeq;
+      session.recvSeq = accepted + 1;
+      const text = textDecoder.decode(pt);
+      if (skipped > 0) onSkipped?.(skipped);
+      return text;
     } finally {
       if (pt) zeroize(pt);
     }

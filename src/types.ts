@@ -162,6 +162,33 @@ export class SessionNotRestorableError extends Error {
   }
 }
 
+/** Stable `code` of `ResponseLostError`. */
+export const RESPONSE_LOST_CODE = 'response_lost';
+
+/**
+ * Rejects a request that was in flight when the SDK found that wallet messages
+ * never reached this page (see the `message_gap` event). The wallet may have
+ * answered, and may have acted: check the chain (for a transaction, look the
+ * sender's nonce or balance up) before asking again. A late answer to this
+ * request is dropped. Match on `code`.
+ */
+export class ResponseLostError extends Error {
+  readonly code = RESPONSE_LOST_CODE;
+  /** The RPC method of the rejected request. */
+  readonly method: string;
+  /** How many wallet messages were skipped. */
+  readonly skipped: number;
+
+  constructor(method: string, skipped: number) {
+    super(
+      `The answer to ${method} may have been lost: ${skipped} wallet message(s) never reached this page. Check the chain before asking again.`
+    );
+    this.name = 'ResponseLostError';
+    this.method = method;
+    this.skipped = skipped;
+  }
+}
+
 export interface ProviderEvents {
   connect: (info: { chainId: string }) => void;
   disconnect: (error: { code: number; message: string; reason?: DisconnectReason }) => void;
@@ -170,6 +197,14 @@ export interface ProviderEvents {
   message: (message: { type: string; data: unknown }) => void;
   statusChanged: (status: ConnectionStatus) => void;
   late_response: (payload: LateResponse) => void;
+  /**
+   * `skipped` wallet messages never reached this page (the relay handed them to
+   * a socket that was closing). The session keeps working. Requests that were in
+   * flight reject with `ResponseLostError`, and a wallet_info or chain change
+   * among the lost messages is not replayed, so re-read the accounts and the
+   * chain if the page depends on them.
+   */
+  message_gap: (gap: { skipped: number }) => void;
 }
 
 /** JSON-RPC request */

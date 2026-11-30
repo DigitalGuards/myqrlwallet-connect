@@ -414,6 +414,178 @@ describe('ConnectionManager desync teardown', () => {
     await expect(cm.ensureChannelJoined()).resolves.toBe(false);
   });
 
+  describe('lost wallet messages', () => {
+    function stubStorageWithOrder(order: string[]): void {
+      const values = new Map<string, string>();
+      vi.stubGlobal('localStorage', {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          order.push('persist');
+          values.set(key, value);
+        },
+        removeItem: (key: string) => values.delete(key),
+      });
+      vi.stubGlobal('navigator', { locks: fakeLockManager() });
+    }
+
+    it('announces a skipped number after the counter checkpoint and before the dispatch', async () => {
+      const order: string[] = [];
+      stubStorageWithOrder(order);
+      const { cm, socket, kex } = await pairedManager();
+      kex.exportPersisted.mockResolvedValue({ ...PERSISTED_KEX });
+      kex.decryptMessage.mockImplementation((_ciphertext, onSkipped) => {
+        onSkipped?.(2);
+        return Promise.resolve(
+          JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id: 'req-7', result: '0x1' })
+        );
+      });
+      order.length = 0;
+      cm.on('message_gap', (gap) => order.push(`gap:${gap.skipped}:${String(gap.answeredId)}`));
+      cm.on('jsonrpc_response', (response) => order.push(`response:${String(response.id)}`));
+
+      socket.emit('message', walletCiphertext(cm));
+
+      await vi.waitFor(() => {
+        expect(order).toContain('response:req-7');
+      });
+      expect(order).toEqual(['persist', 'gap:2:req-7', 'response:req-7']);
+      expect(kex.decryptMessage).toHaveBeenCalledOnce();
+    });
+
+    it('stays silent when no number was skipped', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockResolvedValue(
+        JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id: 'req-1', result: '0x1' })
+      );
+      const gap = vi.fn();
+      const responded = vi.fn();
+      cm.on('message_gap', gap);
+      cm.on('jsonrpc_response', responded);
+
+      socket.emit('message', walletCiphertext(cm));
+
+      await vi.waitFor(() => {
+        expect(responded).toHaveBeenCalledOnce();
+      });
+      expect(gap).not.toHaveBeenCalled();
+    });
+
+    it('names no answered request for a message that is not a response', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockImplementation((_ciphertext, onSkipped) => {
+        onSkipped?.(1);
+        return Promise.resolve(
+          JSON.stringify({ type: 'wallet_info', accounts: [ADDRESS_A], chainId: '0x539' })
+        );
+      });
+      const gap = vi.fn();
+      cm.on('message_gap', gap);
+
+      socket.emit('message', walletCiphertext(cm));
+
+      await vi.waitFor(() => {
+        expect(gap).toHaveBeenCalledOnce();
+      });
+      expect(gap).toHaveBeenCalledWith({ skipped: 1, answeredId: undefined });
+    });
+
+    it('lets a wallet terminate end the session without a gap announcement', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockImplementation((_ciphertext, onSkipped) => {
+        onSkipped?.(1);
+        return Promise.resolve(JSON.stringify({ type: 'terminate' }));
+      });
+      const gap = vi.fn();
+      const terminated = vi.fn();
+      cm.on('message_gap', gap);
+      cm.on('session_terminated', terminated);
+
+      socket.emit('message', walletCiphertext(cm));
+
+      await vi.waitFor(() => {
+        expect(terminated).toHaveBeenCalledOnce();
+      });
+      expect(gap).not.toHaveBeenCalled();
+    });
+
+    it('counts a failure only when the open failed, and a gap resets the failure count', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      const terminated = vi.fn();
+      cm.on('session_terminated', terminated);
+      const answer = (onSkipped?: (skipped: number) => void) => {
+        onSkipped?.(1);
+        return Promise.resolve(
+          JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id: 'req-2', result: '0x1' })
+        );
+      };
+      kex.decryptMessage
+        .mockRejectedValueOnce(new Error('AEAD tag failed'))
+        .mockImplementationOnce((_ciphertext, onSkipped) => answer(onSkipped))
+        .mockRejectedValueOnce(new Error('AEAD tag failed'));
+
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledTimes(3);
+      });
+      await vi.waitFor(() => {
+        expect(cm.getStatus()).not.toBe(ConnectionStatus.KEY_EXCHANGE);
+      });
+      expect(terminated).not.toHaveBeenCalled();
+      expect(cm.isPaired()).toBe(true);
+    });
+  });
+
+  describe('disconnect while the library tears a session down', () => {
+    it('resolves in the plain disconnected state when the tombstone is not confirmed', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockRejectedValue(new Error('AEAD tag failed'));
+      // The tombstone flush is still in flight when the page disconnects, and
+      // it ends unconfirmed (the socket dropped before the relay answered).
+      let finishClose: (confirmed: boolean) => void = () => undefined;
+      socket.closeChannel.mockImplementationOnce(() => {
+        socket.channelId = null;
+        return new Promise<boolean>((resolve) => {
+          finishClose = resolve;
+        });
+      });
+      // A join on a socket that disconnects before the relay answers rejects.
+      let rejectJoin: (error: Error) => void = () => undefined;
+      socket.joinChannel.mockImplementationOnce(
+        () =>
+          new Promise<JoinResult>((_resolve, reject) => {
+            rejectJoin = reject;
+          })
+      );
+      socket.disconnect.mockImplementation(() => {
+        socket.connected = false;
+        socket.channelId = null;
+        rejectJoin(new Error('Socket disconnected before join completed'));
+      });
+      const terminated = vi.fn();
+      cm.on('session_terminated', terminated);
+
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+      await vi.waitFor(() => {
+        expect(socket.closeChannel).toHaveBeenCalledOnce();
+      });
+
+      const disconnecting = cm.disconnect();
+      await vi.waitFor(() => {
+        expect(socket.joinChannel).toHaveBeenCalled();
+      });
+      finishClose(false);
+
+      await expect(disconnecting).resolves.toBeUndefined();
+      expect(terminated).toHaveBeenCalledOnce();
+      expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+      expect(cm.isPaired()).toBe(false);
+    });
+  });
+
   it('zeroizes an abandoned pre-handshake key exchange on reset', async () => {
     const cm = new ConnectionManager({
       dappMetadata: { name: 'Reset handshake', url: 'https://reset.invalid' },

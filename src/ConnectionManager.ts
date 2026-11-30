@@ -210,6 +210,12 @@ function parseJsonRpcResponse(msg: Record<string, unknown>): JsonRpcResponse | n
   return out;
 }
 
+/** The request id a decrypted wire object answers, or undefined when it answers none. */
+function answeredRequestId(parsed: unknown): string | number | undefined {
+  if (!isRecord(parsed) || parsed.type !== MessageType.JSONRPC) return undefined;
+  return parseJsonRpcResponse(parsed)?.id;
+}
+
 function parsePersistedKex(v: unknown): PersistedSession | null {
   if (!isRecord(v)) return null;
   const { protocolVersion, cid, kAeadRaw, htx, sendDir, recvDir, sendSeq, recvSeq } = v;
@@ -357,6 +363,12 @@ interface ConnectionManagerEvents {
    */
   session_terminated: () => void;
   /**
+   * The wallet sent `skipped` messages that never reached this page (the relay
+   * handed them to a socket that was closing). The message that revealed the gap
+   * is about to be dispatched; `answeredId` is the request it answers, if any.
+   */
+  message_gap: (gap: { skipped: number; answeredId: string | number | undefined }) => void;
+  /**
    * The stored pairing cannot be rejoined: the relay refused its channel on
    * the dApp key binding. The session was dropped locally and the manager is
    * disconnected and ready for a fresh pairing.
@@ -407,16 +419,18 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   private disconnectReason: DisconnectReason | null = null;
   // Counts the times a session ended under a running retirement: the relay
   // reported the channel closed (a 'close' event or a tombstone on join), or the
-  // SDK dropped a session the relay refused. disconnect() and
+  // SDK dropped a session the relay refused, or the SDK ended the session itself
+  // (a desync or persistence teardown, confirmed or not). disconnect() and
   // resetForNewChannel() compare it across their awaits.
   private sessionEndsObserved = 0;
   private sessionCreatedAt = Date.now();
   private sessionGeneration = 0;
   private consecutiveDecryptFailures = 0;
   private static MAX_RECONNECT_FAILURES = 5;
-  // Nonces derive from the recv counter and there is no gap tolerance, so a
-  // genuinely desynced stream (peer advanced past us, e.g. the relay's
-  // buffer TTL dropped a ciphertext) fails EVERY subsequent open. Two in a
+  // Nonces derive from the recv counter. KeyExchange tolerates a gap of up to
+  // RECV_LOOKAHEAD lost messages. A peer that advanced further than that (e.g.
+  // the relay's buffer TTL dropped many ciphertexts) fails EVERY subsequent
+  // open, and a failure here means every candidate number failed. Two in a
   // row cannot happen on a healthy stream; requiring the second guards
   // against a one-off injected junk ciphertext killing a live session.
   private static MAX_DECRYPT_FAILURES = 2;
@@ -1053,7 +1067,13 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
    * DISCONNECTED so the consumer drops to a fresh-pairing UI.
    */
   private handleSessionTerminated(relayRetired: boolean): void {
-    if (relayRetired) this.sessionEndsObserved++;
+    // The session is gone locally whether or not the relay confirmed the
+    // tombstone, and nothing is left for a retirement that is running to
+    // retire (the stored record and the key exchange are cleared below). Count
+    // the end either way, so a disconnect() or reset that was waiting on this
+    // channel resolves instead of failing for a channel the library ended.
+    // When the tombstone was not confirmed it may not exist on the relay.
+    this.sessionEndsObserved++;
     this.invalidateSessionWork();
     this.clearReconnectProbe();
     this.clearUnresponsiveTimer();
@@ -1522,8 +1542,11 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       // handleDecryptedMessage happen after recvSeq advanced and say nothing
       // about stream health, so they must not count toward a teardown.
       let decrypted: string;
+      let skipped = 0;
       try {
-        decrypted = await context.keyExchange.decryptMessage(message);
+        decrypted = await context.keyExchange.decryptMessage(message, (count) => {
+          skipped = count;
+        });
       } catch (err) {
         if (!this.isSessionWorkCurrent(context)) return;
         logError('ConnectionManager', 'Failed to decrypt message:', err);
@@ -1547,6 +1570,12 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       if (!this.isSessionWorkCurrent(context)) return;
       try {
         const parsed: unknown = JSON.parse(decrypted);
+        if (skipped > 0 && !(isRecord(parsed) && parsed.type === MessageType.TERMINATE)) {
+          // The wallet sent messages this page never received. Tell the
+          // provider before it sees this message, naming the request this
+          // message answers so that request is not reported as lost.
+          this.emit('message_gap', { skipped, answeredId: answeredRequestId(parsed) });
+        }
         if (isRecord(parsed)) {
           await this.handleDecryptedMessage(parsed, context);
         } else {
