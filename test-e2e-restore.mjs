@@ -194,6 +194,9 @@ class Wallet {
     this.methods = [];
     this.terminated = false;
     this.chain = Promise.resolve();
+    // While true, JSON-RPC requests are recorded in `held` and left unanswered.
+    this.hold = false;
+    this.held = [];
   }
 
   async pair(dapp, issuedUri) {
@@ -259,8 +262,21 @@ class Wallet {
     }
     if (plain.type !== MessageType.JSONRPC) return;
     this.methods.push(plain.method);
+    if (this.hold) {
+      this.held.push(plain);
+      return;
+    }
+    await this.answer(plain);
+  }
+
+  async answer(plain) {
     const result = plain.method === 'qrl_requestAccounts' ? [WALLET_ADDRESS] : TX_HASH;
     await this.send({ type: MessageType.JSONRPC, jsonrpc: '2.0', id: plain.id, result });
+  }
+
+  async releaseHeld() {
+    this.hold = false;
+    for (const plain of this.held.splice(0)) await this.answer(plain);
   }
 
   async rejoin() {
@@ -331,6 +347,21 @@ async function reload(old, storageKey) {
   const next = newDapp(storageKey, { autoReconnect: true });
   return next;
 }
+
+/**
+ * What a page that is closing does to a wallet message: the relay hands it to
+ * the socket and the page never reads it. The socket stays joined, so the relay
+ * buffers nothing and the message is gone for good.
+ */
+function dropIncoming(dapp) {
+  dapp.connectionManager.socketClient.socket.removeAllListeners('message');
+}
+
+const WALLET_INFO = {
+  type: MessageType.WALLET_INFO,
+  accounts: [WALLET_ADDRESS],
+  chainId: '0x7e7e',
+};
 
 async function walletSeesTombstone(wallet) {
   wallet.socket.emit('leave_channel', { channelId: wallet.channelId });
@@ -847,6 +878,124 @@ scenario(
   }
 );
 
+const SEND_TX = {
+  method: 'qrl_sendTransaction',
+  params: [{ from: WALLET_ADDRESS, to: OTHER_ADDRESS, value: '0x1' }],
+};
+
+scenario(
+  'a wallet answer lost to a closing page: the reloaded page repeats the request, no teardown, the session keeps working',
+  async () => {
+    const { dapp, wallet, storageKey } = await pairedSession();
+    dropIncoming(dapp);
+    // The old page asks; the wallet answers; the answer reaches a dead listener.
+    dapp.request(SEND_TX).catch(() => undefined);
+    await waitFor(() => wallet.methods.includes('qrl_sendTransaction'), 'the wallet to see the request');
+    await sleep(150);
+    const restored = await reload(dapp, storageKey);
+    const gaps = [];
+    const late = [];
+    restored.on('message_gap', (gap) => gaps.push(gap));
+    restored.on('late_response', (event) => late.push(event));
+    await waitFor(
+      () => restored.getStatus() === ConnectionStatus.CONNECTED,
+      'restored dApp to be CONNECTED'
+    );
+
+    // The page repeats its request; the wallet's answer carries the next number.
+    const hash = await restored.request(SEND_TX);
+
+    assert.equal(hash, TX_HASH);
+    assert.deepEqual(gaps, [{ skipped: 1 }]);
+    assert.equal(late.length, 1, 'the lost answer of the earlier page is reported once');
+    assert.equal(late[0].method, 'qrl_sendTransaction');
+    assert.equal(late[0].error.data.reason, 'response_lost');
+    assert.equal(restored.getStatus(), ConnectionStatus.CONNECTED);
+    assert.equal(restored.isPaired(), true);
+    assert.equal(restored.hasStoredSession(), true);
+    assert.equal(restored.events.disconnect.length, 0, 'no teardown');
+    assert.equal(wallet.terminated, false);
+    assert.equal(await restored.request(SEND_TX), TX_HASH, 'the session keeps working');
+    assert.deepEqual(gaps, [{ skipped: 1 }], 'one gap, one event');
+    wallet.close();
+  }
+);
+
+scenario(
+  'a wallet message lost to a closing page: a request pending on the new page ends with the typed error, the session keeps working',
+  async () => {
+    const { dapp, wallet, storageKey } = await pairedSession();
+    dropIncoming(dapp);
+    await wallet.send(WALLET_INFO);
+    await sleep(150);
+    const restored = await reload(dapp, storageKey);
+    const gaps = [];
+    const late = [];
+    restored.on('message_gap', (gap) => gaps.push(gap));
+    restored.on('late_response', (event) => late.push(event));
+    await waitFor(
+      () => restored.getStatus() === ConnectionStatus.CONNECTED,
+      'restored dApp to be CONNECTED'
+    );
+
+    wallet.hold = true;
+    const outcome = restored.request(SEND_TX).then(
+      () => null,
+      (err) => err
+    );
+    await waitFor(() => wallet.held.length === 1, 'the wallet to hold the request');
+    // The next wallet message reveals the gap and does not answer the request.
+    await wallet.send(WALLET_INFO);
+
+    const err = await outcome;
+    assert.ok(err, 'the pending request must reject');
+    assert.equal(err.code, 'response_lost');
+    assert.equal(err.method, 'qrl_sendTransaction');
+    assert.equal(err.skipped, 1);
+    assert.deepEqual(gaps, [{ skipped: 1 }]);
+    assert.equal(restored.getStatus(), ConnectionStatus.CONNECTED);
+    assert.equal(restored.events.disconnect.length, 0, 'no teardown');
+    assert.equal(wallet.terminated, false);
+
+    // The answer to the rejected request arrives late and is dropped.
+    await wallet.releaseHeld();
+    await sleep(150);
+    assert.equal(late.length, 0, 'a late answer to a rejected request is dropped');
+    assert.equal(restored.isPaired(), true);
+    assert.equal(await restored.request(SEND_TX), TX_HASH, 'the session keeps working');
+    assert.deepEqual(restored.events.errors, []);
+    wallet.close();
+  }
+);
+
+scenario(
+  'more lost messages than the look-ahead covers end in the teardown, and a disconnect() at any moment around it resolves',
+  async () => {
+    for (const delayMs of [0, 5, 25, 100]) {
+      await restartRelay();
+      const { dapp, wallet } = await pairedSession();
+      dropIncoming(dapp);
+      // Five lost messages, one more than the look-ahead of four.
+      for (let i = 0; i < 5; i++) await wallet.send(WALLET_INFO);
+      await sleep(100);
+      // The page process keeps running, so give it a fresh reader for the rest.
+      const socketClient = dapp.connectionManager.socketClient;
+      socketClient.socket.on('message', (data) => socketClient.emit('message', data));
+      await wallet.send(WALLET_INFO);
+      await wallet.send(WALLET_INFO);
+      if (delayMs > 0) await sleep(delayMs);
+      await dapp.disconnect().catch((err) => {
+        throw new Error(`delay ${delayMs} ms: disconnect() failed: ${err.message}`);
+      });
+      assert.equal(dapp.getStatus(), ConnectionStatus.DISCONNECTED);
+      assert.equal(dapp.hasStoredSession(), false);
+      assert.equal(dapp.isPaired(), false);
+      assert.equal(await walletSeesTombstone(wallet), true, 'the channel ends tombstoned');
+      wallet.close();
+    }
+  }
+);
+
 // ── Run ─────────────────────────────────────────────────────────
 
 const TIMEOUT = setTimeout(() => {
@@ -864,7 +1013,17 @@ for (const { name, run } of scenarios) {
   heldLocks.clear();
   await restartRelay();
   try {
-    await run();
+    // A scenario that waits for an answer that never comes fails on its own
+    // instead of running into the whole-harness timeout.
+    let timer;
+    const limit = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('scenario timed out after 45s')), 45000);
+    });
+    try {
+      await Promise.race([run(), limit]);
+    } finally {
+      clearTimeout(timer);
+    }
     console.log(`PASS ${name}`);
   } catch (err) {
     failed++;

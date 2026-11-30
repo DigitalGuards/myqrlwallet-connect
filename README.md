@@ -157,6 +157,7 @@ The main class. Creates a connection manager and EIP-1193 provider.
 | `chainChanged`    | `string`            | Chain switched                                   |
 | `statusChanged`   | `ConnectionStatus`  | Intermediate lifecycle states (see values below) |
 | `connection_lost` | (none)              | Emitted after 5 failed reconnection attempts     |
+| `message_gap`     | `{ skipped }`       | Wallet messages never reached this page (see below) |
 
 #### `ConnectionStatus` values
 
@@ -208,6 +209,49 @@ field must exactly match that approved address.
 `qrl_requestAccounts` succeeds and is never forwarded to hosted node RPC.
 An account string is not proof of control. For authentication, request a fresh
 challenge with `qrl_signMessage` and verify it with `verifyMessageForSigner`.
+
+## Lost wallet messages
+
+The relay hands a message to the dApp's socket without waiting for the dApp to
+confirm it. A message handed to a socket that is closing (a page reload within
+a fraction of a second, a network that dropped before the relay noticed) never
+reaches the page. The SDK reads the next wallet message even when up to 4
+messages before it were lost, so the session keeps working. A gap of 5 or more
+lost messages still ends the session as before.
+
+When the SDK detects a gap it does three things, and resends nothing:
+
+- It emits `message_gap` with `{ skipped }`, the number of lost messages.
+- It rejects every request that was in flight, except the one the message that
+  revealed the gap answers, with `ResponseLostError`. The wallet may have
+  answered and acted. Check the chain (for a transaction, the sender's nonce or
+  the transaction by hash) before you ask again. A late answer to a rejected
+  request is dropped.
+- It reports a request that an earlier page load left in flight (a restricted
+  request, kept across a reload) as a `late_response` with an `error` whose
+  `data` is `{ reason: 'response_lost', skipped }`.
+
+A request sent after the gap is detected is not affected. A request sent
+between the loss and the detection cannot be told apart from one sent before it,
+so it is rejected as well, and that rejection can be a false alarm.
+
+```typescript
+import { ResponseLostError } from '@qrlwallet/connect';
+
+provider.on('message_gap', ({ skipped }) => {
+  // A lost wallet_info or chain change is not replayed: re-read the accounts and
+  // the chain here if the page depends on them.
+});
+
+try {
+  await provider.request({ method: 'qrl_sendTransaction', params: [tx] });
+} catch (error) {
+  if (error instanceof ResponseLostError) {
+    // error.code === 'response_lost', error.method, error.skipped
+    await checkTheChainBeforeSendingAgain();
+  }
+}
+```
 
 ## Requests the wallet did not go through with
 

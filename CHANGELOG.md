@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `message_gap` provider event with `{ skipped }`, emitted when the SDK finds
+  that wallet messages never reached this page.
+- `ResponseLostError` (exported, with the constant `RESPONSE_LOST_CODE`). Its
+  stable `code` is `'response_lost'`, and it carries `method` and `skipped`. It
+  rejects every request that was in flight when a gap was found, except the
+  request that the revealing message answers. The wallet may have answered and
+  acted, so check the chain before you ask again. Nothing is resent. A request
+  of an earlier page load that was still in flight is reported as a
+  `late_response` with an `error` whose `data` is
+  `{ reason: 'response_lost', skipped }`.
+
+### Changed
+
+- A message the relay handed to a closing socket (a page reload within about a
+  hundred milliseconds of it, a network that dropped before the relay's ping
+  gave up) no longer ends the session. Such a message desynced the receive
+  counter for good: the next wallet message failed to open, the one after it was
+  the second failure, and the SDK tore the session down. The dApp side now also
+  tries the next 4 numbers when the expected one fails, and continues after the
+  first that opens.
+- `disconnect()` that runs while the SDK tears a session down itself (a desync,
+  a failed counter checkpoint) resolves in the plain disconnected state. It no longer fails with "Unable to retire the relay
+  channel" for a channel the SDK had already ended, also when the relay did not
+  confirm the tombstone before the socket dropped.
+- `KeyExchange.decryptMessage` takes an optional second argument, a callback that
+  receives the number of skipped messages. Without it nothing changes for the
+  caller.
+
+### Security
+
+- Receive acceptance rule, dApp side: a ciphertext opens when it authenticates
+  under the expected receive number or under one of the next 4 numbers (`RECV_LOOKAHEAD`),
+  tried in ascending order. A number below the expected one is never tried, so a
+  replayed or reordered-backwards ciphertext stays refused. The nonce and the
+  associated data use the candidate number exactly as the normal path does, a
+  failed attempt changes no state, and the counter moves to the accepted number
+  plus one and is checkpointed before the plaintext is acted on. One failure
+  counts toward the two-failure teardown only after every candidate failed. The
+  wallet side keeps accepting only the expected number. The relay can already
+  drop a message. It can now also make the dApp skip up to 4 messages at a time
+  without ending the session, and the SDK reports each skip.
+
 ## [5.3.0] - 2026-11-30
 
 ### Fixed

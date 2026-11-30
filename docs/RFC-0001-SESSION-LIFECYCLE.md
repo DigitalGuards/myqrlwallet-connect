@@ -22,7 +22,7 @@ Current timer/heuristic inventory (all still live):
 | Message buffer | relay | 50 msgs / 5 min |
 | Request timeout | SDK | 5 min |
 | Session TTL | both | 7 days |
-| Desync teardown | both | 2 consecutive AEAD open failures |
+| Desync teardown | both | 2 consecutive AEAD open failures (dApp side: a failure means the expected number and the next 4 all failed) |
 
 ## Proposal 1: declared session states (replaces roster-guessing)
 
