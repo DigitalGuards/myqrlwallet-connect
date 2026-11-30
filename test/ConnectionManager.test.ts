@@ -3030,10 +3030,10 @@ describe('ConnectionManager rejoin retry after a participant conflict', () => {
       dappMetadata: { name: 'Stored retry', url: 'https://stored-retry.invalid' },
     });
     const socket = latestMockSocket;
-    const hydrated = (await import('../src/KeyExchange.js')).KeyExchange as unknown as {
-      sessionFromPersisted: ReturnType<typeof vi.fn>;
-    };
-    hydrated.sessionFromPersisted.mockResolvedValue({});
+    const hydrate = vi.mocked(
+      (await import('../src/KeyExchange.js')).KeyExchange
+    ).sessionFromPersisted;
+    hydrate.mockResolvedValue(malformed(undefined));
     nextJoinError = new Error(CONFLICT);
     vi.useFakeTimers();
 

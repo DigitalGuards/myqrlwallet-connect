@@ -1172,7 +1172,7 @@ scenario(
   async () => {
     const keepalive = [RELAY_CONFIG.RELAY_PING_INTERVAL_MS, RELAY_CONFIG.RELAY_PING_TIMEOUT_MS];
     // Short keepalive values for this scenario's relay only: the relay reaps a
-    // silent socket after about 1.8 s instead of 24 s.
+    // silent socket after about 1.8 s (24 s in production).
     RELAY_CONFIG.RELAY_PING_INTERVAL_MS = 300;
     RELAY_CONFIG.RELAY_PING_TIMEOUT_MS = 1500;
     try {

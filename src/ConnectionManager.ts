@@ -592,7 +592,8 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         return;
       }
       // The automatic rejoin of a paired session met the previous dApp socket,
-      // which the relay still believes in. Retry instead of giving up. A fresh
+      // which the relay still believes in. Retry; giving up comes only after the
+      // schedule is used up. A fresh
       // pairing has no key exchange yet and keeps its own rotation to a new channel.
       if (this.keyExchange?.areKeysExchanged() && this.isDappParticipantConflictError(err)) {
         this.scheduleRejoinRetry();
@@ -1692,8 +1693,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   private confirmDelivered(context: SessionWorkContext): void {
     const state = this.delivery;
     if (
-      !state ||
-      state.epoch === null ||
+      state?.epoch == null ||
       state.last < 1 ||
       state.channelId !== context.channelId ||
       !this.isSessionWorkCurrent(context)
@@ -1721,8 +1721,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     const state = this.delivery;
     if (
       stamp &&
-      state &&
-      state.channelId === context.channelId &&
+      state?.channelId === context.channelId &&
       state.epoch === stamp.epoch &&
       stamp.number <= state.last
     ) {
@@ -2299,9 +2298,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       chainId: this.chainId,
       createdAt: this.sessionCreatedAt,
       lastActivity: Date.now(),
-      ...(this.delivery &&
-      this.delivery.channelId === context.channelId &&
-      this.delivery.epoch !== null
+      ...(this.delivery?.channelId === context.channelId && this.delivery.epoch !== null
         ? { delivery: { epoch: this.delivery.epoch, last: this.delivery.last } }
         : {}),
     };
