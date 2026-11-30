@@ -168,11 +168,13 @@ export class SessionNotRestorableError extends Error {
 export const RESPONSE_LOST_CODE = 'response_lost';
 
 /**
- * Rejects a request that was in flight when the SDK found that wallet messages
- * never reached this page (see the `message_gap` event). The wallet may have
- * answered, and may have acted: check the chain (for a transaction, look the
- * sender's nonce or balance up) before asking again. A late answer to this
- * request is dropped. Match on `code`.
+ * Rejects a request that was sent before the latest channel join when the SDK
+ * found that wallet messages never reached this page (see the `message_gap`
+ * event). The wallet may have answered, and may have acted: check the chain (for
+ * a transaction, look the sender's nonce or the transaction by hash up) before
+ * asking again. If the answer to an approval-bound request still arrives, it is
+ * delivered as a `late_response`. The answer to a rejected read is dropped.
+ * Match on `code`.
  */
 export class ResponseLostError extends Error {
   readonly code = RESPONSE_LOST_CODE;
@@ -201,10 +203,11 @@ export interface ProviderEvents {
   late_response: (payload: LateResponse) => void;
   /**
    * `skipped` wallet messages never reached this page (the relay handed them to
-   * a socket that was closing). The session keeps working. Requests that were in
-   * flight reject with `ResponseLostError`, and a wallet_info or chain change
-   * among the lost messages is not replayed, so re-read the accounts and the
-   * chain if the page depends on them.
+   * a socket that was closing). The session keeps working. Requests sent before
+   * the latest channel join reject with `ResponseLostError` (the one the
+   * revealing message answers excepted), and a wallet_info or chain change among
+   * the lost messages is not replayed, so re-read the accounts and the chain if
+   * the page depends on them.
    */
   message_gap: (gap: { skipped: number }) => void;
 }

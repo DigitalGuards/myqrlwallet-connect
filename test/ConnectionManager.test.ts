@@ -631,6 +631,77 @@ describe('ConnectionManager desync teardown', () => {
       expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
       expect(cm.isPaired()).toBe(false);
     });
+
+    /** The real SocketClient returns false when no channel is left to close. */
+    function faithfulClose(socket: MockSocketClient, answer: () => Promise<boolean>): void {
+      socket.closeChannel.mockImplementation(() => {
+        const hadChannel = socket.channelId !== null;
+        socket.channelId = null;
+        return hadChannel ? answer() : Promise.resolve(false);
+      });
+    }
+
+    it('ends cleanly when the wallet goodbye is the second failed open while the TERMINATE is flushing', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockRejectedValue(new Error('AEAD tag failed'));
+      faithfulClose(socket, () => Promise.resolve(true));
+      // The dApp TERMINATE waits for the relay acknowledgement.
+      let acknowledge: () => void = () => undefined;
+      socket.sendMessage.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            acknowledge = () => {
+              resolve({ success: true, buffered: false });
+            };
+          })
+      );
+
+      const disconnecting = cm.disconnect();
+      await vi.waitFor(() => {
+        expect(socket.sendMessage).toHaveBeenCalled();
+      });
+      // The wallet's goodbye and one more frame cannot be opened.
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledTimes(2);
+      });
+      acknowledge();
+
+      await expect(disconnecting).resolves.toBeUndefined();
+      // The retirement owns the close; the teardown leaves the channel to it.
+      expect(socket.closeChannel).toHaveBeenCalledOnce();
+      expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+      expect(cm.isPaired()).toBe(false);
+    });
+
+    it('ends cleanly when two failed opens arrive while the disconnect close is in flight', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockRejectedValue(new Error('AEAD tag failed'));
+      let finishClose: (confirmed: boolean) => void = () => undefined;
+      faithfulClose(
+        socket,
+        () =>
+          new Promise<boolean>((resolve) => {
+            finishClose = resolve;
+          })
+      );
+
+      const disconnecting = cm.disconnect();
+      await vi.waitFor(() => {
+        expect(socket.closeChannel).toHaveBeenCalled();
+      });
+      socket.emit('message', walletCiphertext(cm));
+      socket.emit('message', walletCiphertext(cm));
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledTimes(2);
+      });
+      finishClose(true);
+
+      await expect(disconnecting).resolves.toBeUndefined();
+      expect(socket.closeChannel).toHaveBeenCalledOnce();
+      expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+    });
   });
 
   it('zeroizes an abandoned pre-handshake key exchange on reset', async () => {

@@ -1653,6 +1653,14 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
    */
   private async teardownDesyncedSession(context: SessionWorkContext): Promise<void> {
     if (!this.isSessionWorkCurrent(context)) return;
+    if (this.retirementsRunning > 0) {
+      // A disconnect() or reset is retiring this channel and ends the session
+      // itself. Taking the channel here would make its own close find nothing
+      // to close and leave it with an unconfirmed tombstone. The wallet's
+      // goodbye to our TERMINATE can itself be the second failed open.
+      log('ConnectionManager', 'Desync found during a retirement; the retirement ends the session');
+      return;
+    }
     warn('ConnectionManager', 'AEAD stream desynced beyond recovery; terminating session');
     let relayRetired = false;
     try {
