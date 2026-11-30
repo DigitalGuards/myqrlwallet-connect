@@ -220,7 +220,8 @@ up to about 24 s: ping every 4 s, 20 s to answer) never reaches the page. The
 SDK reads the next wallet message even when up to 4 messages before it were
 lost, so the session keeps working. A gap of 5 or more lost messages still ends
 the session as before. The SDK finds a gap only when the wallet sends its next
-message. Until then a lost answer to an approval stays pending.
+message. A lost answer to an approval stays pending until its timeout; the gap
+report tells the page which approvals that concerns.
 
 When the SDK finds a gap it resends nothing and does this:
 
