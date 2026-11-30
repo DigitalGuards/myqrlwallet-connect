@@ -77,6 +77,10 @@ Proposal 1: parked-state awareness already shrinks the window because a
 sender can hold messages client-side while the peer is parked instead of
 racing the relay TTL.
 
+Superseded in part by [RFC-0002](RFC-0002-RELAY-REDELIVERY.md): the relay keeps
+each message until the receiver confirms it, which closes the loss window without
+a sender-side retransmit and without a protocol version bump.
+
 ## Sequencing
 
 1. Proposal 2 wallet half + Proposal 1 (relay + both mirrors, additive).

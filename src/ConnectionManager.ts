@@ -1663,9 +1663,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       return false;
     }
     const current: DeliveryState =
-      this.delivery?.channelId === channelId
-        ? this.delivery
-        : { channelId, epoch: null, last: 0 };
+      this.delivery?.channelId === channelId ? this.delivery : { channelId, epoch: null, last: 0 };
     this.delivery =
       current.epoch === redelivery.epoch
         ? { channelId, epoch: current.epoch, last: Math.max(current.last, redelivery.through) }

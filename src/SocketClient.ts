@@ -96,11 +96,7 @@ export interface DeliveryClaim {
  */
 export interface DeliveryHooks {
   claim: (channelId: string) => DeliveryClaim;
-  onJoinAck: (
-    channelId: string,
-    redelivery: RedeliveryAck | null,
-    messages: unknown[]
-  ) => boolean;
+  onJoinAck: (channelId: string, redelivery: RedeliveryAck | null, messages: unknown[]) => boolean;
 }
 
 const DELIVERY_EPOCH_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -563,7 +559,11 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
           let consumed = false;
           if (hooks && response.terminated !== true) {
             try {
-              consumed = hooks.onJoinAck(channelId, active && redelivery ? redelivery : null, messages);
+              consumed = hooks.onJoinAck(
+                channelId,
+                active && redelivery ? redelivery : null,
+                messages
+              );
             } catch (hookError) {
               logError('Socket', 'Delivery hook failed:', hookError);
             }

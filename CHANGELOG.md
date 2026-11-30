@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.5.0] - 2026-12-01
+
+### Added
+
+- Relay redelivery, receiver part (RFC-0002, `docs/RFC-0002-RELAY-REDELIVERY.md`). The
+  join carries `redelivery: { v: 1, epoch, last }`. A relay that has redelivery on
+  numbers every message per direction, keeps it after handing it over and lists
+  everything above the receiver's `last` at the next join. The library discards a
+  number it already processed before any open (no failure count), moves `last`
+  together with the receive counter in one task on the persistence queue, and sends
+  `delivery_ack { channelId, epoch, through }` only after that write has returned.
+  A lost answer now arrives after the rejoin: a pending approval resolves, or a
+  reloaded page gets a `late_response`, with no second prompt and no `message_gap`.
+  Nothing for an integrator to call. An old relay, or one with the switch off,
+  behaves as in 5.4.0.
+- The stored session carries an optional `delivery: { epoch, last }` field in the
+  same write as the receive counter. The record stays version 5. Older records and
+  invalid values read as no state.
+- `SocketClient.setDeliveryHooks()`, `SocketClient.confirmDelivery()` and
+  `JoinResult.redelivery`.
+
+### Changed
+
+- The rejoin of a paired session that the relay refuses with "A dapp participant is
+  already connected" (the relay still believes in the previous dApp socket for up to
+  about 24 s after a dropped network) is retried after 2, 4, 8, 16 and 30 seconds.
+  When the schedule is used up the outcome is the old one: disconnected with reason
+  `wallet_away`, session kept. A fresh pairing keeps its rotation to a new channel.
+  `disconnect()` and `newConnection()` cancel a waiting retry.
+- The AEAD open of a received message runs inside the persistence queue together
+  with the checkpoint of the receive counter.
+
+### Security
+
+- The acceptance rule of 5.4.0 is unchanged: the expected receive number or one of
+  the next 4, never a lower one, a failed open changes no state, two failed opens end
+  the session. `KeyExchange` and `PQCrypto` are untouched. The delivery epoch and
+  number are not authenticated and enter no nonce, associated data or key. They only
+  make the receiver drop a frame it already processed before it opens it, and tell
+  the relay what it may delete. The send number is still stored before every
+  encrypted send. `delivery_ack` is a relay event outside the encrypted channel and
+  consumes no send number.
+
 ## [5.4.0] - 2026-11-30
 
 ### Added

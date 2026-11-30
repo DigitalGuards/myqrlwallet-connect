@@ -210,6 +210,23 @@ field must exactly match that approved address.
 An account string is not proof of control. For authentication, request a fresh
 challenge with `qrl_signMessage` and verify it with `verifyMessageForSigner`.
 
+## Messages the relay kept for you (5.5.0)
+
+With a relay that has redelivery on, a wallet message that was lost on its way to
+your page arrives after the rejoin. There is nothing to call. A page that reloads
+at the moment the wallet answers gets the answer as a `late_response`. A page
+whose network dropped (the production relay needs up to about 24 s to notice)
+rejoins by itself, and a pending approval then resolves without a second prompt.
+The library confirms each message only after it has stored its receive counter, so
+the relay can drop it. A page on an older relay behaves as in 5.4.0, including the
+section below. Details are in [RFC-0002](docs/RFC-0002-RELAY-REDELIVERY.md).
+
+When the relay still believes in your previous socket it refuses the rejoin of a
+paired session ("A dapp participant is already connected"). The library retries
+after 2, 4, 8, 16 and 30 seconds. If all of them are refused the connection ends
+as before: disconnected with `reason: 'wallet_away'`, session kept. `disconnect()`
+and `newConnection()` cancel a waiting retry.
+
 ## Lost wallet messages
 
 The relay hands a message to the dApp's socket without waiting for the dApp to
