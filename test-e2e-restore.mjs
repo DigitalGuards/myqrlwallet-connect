@@ -101,6 +101,10 @@ function lockManagerFor(tab) {
 }
 
 let tabCounter = 0;
+// Every dApp a scenario created. A dApp left behind keeps reconnecting to each
+// later relay on the same port and takes connection slots away from it, so the
+// runner ends all of them after a scenario.
+const createdDapps = [];
 
 /** A browser drops a tab's socket and its Web Locks when the page goes away. */
 function killTab(provider) {
@@ -114,6 +118,7 @@ function killTab(provider) {
 // ── Relay ───────────────────────────────────────────────────────
 
 let relay;
+let relayHttp;
 
 // Relay redelivery switch: HARNESS_REDELIVERY=on runs the file against a relay
 // with redelivery on, anything else with it off. A scenario can force a mode.
@@ -122,6 +127,7 @@ let relayMode = FILE_MODE;
 
 async function startRelay() {
   const httpServer = createServer();
+  relayHttp = httpServer;
   relay = createRelayServer(httpServer, { redeliveryEnabled: relayMode === 'on' });
   await new Promise((resolve) => httpServer.listen(PORT, resolve));
 }
@@ -398,6 +404,7 @@ function newDapp(storageKey, { autoReconnect = false } = {}) {
     if (payload.type === 'error') events.errors.push(payload.data);
   });
   dapp.events = events;
+  createdDapps.push(dapp);
   dapp.tabId = tab;
   dapp.once_connected = new Promise((resolve) => {
     if (dapp.getStatus() === ConnectionStatus.CONNECTED) resolve();
@@ -1172,9 +1179,10 @@ scenario(
   async () => {
     const keepalive = [RELAY_CONFIG.RELAY_PING_INTERVAL_MS, RELAY_CONFIG.RELAY_PING_TIMEOUT_MS];
     // Short keepalive values for this scenario's relay only: the relay reaps a
-    // silent socket after about 1.8 s (24 s in production).
+    // silent socket after about 4.3 s (24 s in production), so the first rejoin
+    // and the first retry are refused and the second retry succeeds.
     RELAY_CONFIG.RELAY_PING_INTERVAL_MS = 300;
-    RELAY_CONFIG.RELAY_PING_TIMEOUT_MS = 1500;
+    RELAY_CONFIG.RELAY_PING_TIMEOUT_MS = 4000;
     try {
       await restartRelay();
       const { dapp, wallet } = await pairedSession();
@@ -1256,11 +1264,14 @@ scenario(
     const statuses = [];
     dapp.on('statusChanged', (status) => statuses.push(status));
 
+    // A crash: every connection ends abruptly, so the client sees a transport
+    // close and reconnects by itself (a clean server disconnect would not).
+    relayHttp.closeAllConnections();
     await restartRelay();
     await waitFor(() => statuses.length > 0, 'the dApp to notice the restart', 15000);
     await waitFor(
       () => dapp.getStatus() === ConnectionStatus.WAITING,
-      'the dApp to rejoin the new relay',
+      `the dApp to rejoin the new relay (statuses ${JSON.stringify(statuses)}, now ${dapp.getStatus()}, errors ${JSON.stringify(dapp.events.errors)})`,
       15000
     );
     await wallet.reconnect();
@@ -1312,7 +1323,12 @@ for (const { name, run, options } of scenarios) {
     console.log(`PASS ${name}`);
   } catch (err) {
     failed++;
-    console.log(`FAIL ${name}\n     ${String(err.message).split('\n').slice(0, 6).join('\n     ')}`);
+    console.log(`FAIL ${name}\n     ${String(err.message).split('\n').slice(0, 6).join('\n     ')}${process.env.HARNESS_DEBUG ? `\n${err.stack}` : ''}`);
+  } finally {
+    for (const dapp of createdDapps.splice(0)) {
+      const socket = dapp.connectionManager.socketClient.socket;
+      if (socket) socket.disconnect();
+    }
   }
 }
 clearTimeout(TIMEOUT);
