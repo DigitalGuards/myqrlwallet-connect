@@ -945,17 +945,14 @@ scenario(
     await wallet.send(WALLET_INFO);
     await sleep(150);
     for (const reader of readers) socketClient.socket.on('message', reader);
-    const epochBefore = dapp.connectionManager.getJoinEpoch();
+    const statuses = [];
+    dapp.on('statusChanged', (status) => statuses.push(status));
     // The transport drops; the socket reconnects and rejoins the channel.
     socketClient.socket.io.engine.close();
     await waitFor(
-      () => dapp.connectionManager.getJoinEpoch() > epochBefore,
-      'the socket to rejoin the channel',
+      () => statuses.length > 0 && dapp.getStatus() === ConnectionStatus.CONNECTED,
+      'the dApp to be CONNECTED again after the rejoin',
       15000
-    );
-    await waitFor(
-      () => dapp.getStatus() === ConnectionStatus.CONNECTED,
-      'the dApp to be CONNECTED again'
     );
 
     // The next wallet message carries the next number and reveals the gap.
