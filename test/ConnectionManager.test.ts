@@ -2948,3 +2948,155 @@ describe('ConnectionManager retirement survives the wallet goodbye', () => {
     await done;
   });
 });
+
+describe('ConnectionManager rejoin retry after a participant conflict', () => {
+  const CONFLICT = 'A dapp participant is already connected';
+  const JOIN_AT_MS = [2000, 6000, 14000, 30000, 60000];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    nextJoinError = null;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function joinCalls(socket: MockSocketClient): number {
+    return socket.joinChannel.mock.calls.length;
+  }
+
+  it('retries the automatic rejoin of a paired session and ends connected when the conflict clears', async () => {
+    const { cm, socket } = await pairedManager();
+    const base = joinCalls(socket);
+    vi.useFakeTimers();
+
+    // The automatic rejoin was refused by the stale previous socket.
+    socket.emit('error', new Error(CONFLICT));
+    expect(joinCalls(socket)).toBe(base);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(joinCalls(socket)).toBe(base);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(joinCalls(socket)).toBe(base + 1);
+    expect(cm.getStatus()).toBe(ConnectionStatus.CONNECTED);
+    // The schedule starts over after a success: nothing is waiting.
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(joinCalls(socket)).toBe(base + 1);
+  });
+
+  it('retries at 2, 6, 14, 30 and 60 seconds, then ends with wallet_away and stops', async () => {
+    const { cm, socket } = await pairedManager();
+    const base = joinCalls(socket);
+    socket.joinChannel.mockImplementation(() => Promise.reject(new Error(CONFLICT)));
+    vi.useFakeTimers();
+    const reasons: (string | null)[] = [];
+    cm.on('disconnect_reason', (reason) => reasons.push(reason));
+
+    socket.emit('error', new Error(CONFLICT));
+    for (const [index, at] of JOIN_AT_MS.entries()) {
+      await vi.advanceTimersByTimeAsync(at - (JOIN_AT_MS[index - 1] ?? 0));
+      expect(joinCalls(socket)).toBe(base + index + 1);
+      if (index < JOIN_AT_MS.length - 1) {
+        expect(cm.getStatus()).toBe(ConnectionStatus.RECONNECTING);
+      }
+    }
+
+    expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+    expect(cm.getDisconnectReason()).toBe('wallet_away');
+    await vi.advanceTimersByTimeAsync(300000);
+    expect(joinCalls(socket)).toBe(base + JOIN_AT_MS.length);
+    // The paired session is kept.
+    expect(cm.isPaired()).toBe(true);
+  });
+
+  it('does not retry a join failure that is not the conflict', async () => {
+    const { cm, socket } = await pairedManager();
+    const base = joinCalls(socket);
+    vi.useFakeTimers();
+
+    socket.emit('error', new Error('Relay returned a malformed join acknowledgement'));
+    await vi.advanceTimersByTimeAsync(120000);
+
+    expect(joinCalls(socket)).toBe(base);
+    expect(cm.getStatus()).not.toBe(ConnectionStatus.DISCONNECTED);
+  });
+
+  it('retries the rejoin of a restored stored session that meets the conflict', async () => {
+    const values = installBrowserStorage();
+    values.set(STORAGE_KEY, storedSession());
+    const cm = new ConnectionManager({
+      dappMetadata: { name: 'Stored retry', url: 'https://stored-retry.invalid' },
+    });
+    const socket = latestMockSocket;
+    const hydrated = (await import('../src/KeyExchange.js')).KeyExchange as unknown as {
+      sessionFromPersisted: ReturnType<typeof vi.fn>;
+    };
+    hydrated.sessionFromPersisted.mockResolvedValue({});
+    nextJoinError = new Error(CONFLICT);
+    vi.useFakeTimers();
+
+    const restored = cm.reconnect();
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(restored).resolves.toBe(false);
+    expect(cm.getStatus()).toBe(ConnectionStatus.RECONNECTING);
+    expect(joinCalls(socket)).toBe(1);
+    // The hydrated session is paired.
+    latestMockKex.exchanged = true;
+    await vi.advanceTimersByTimeAsync(2000);
+
+    expect(joinCalls(socket)).toBe(2);
+    expect(cm.getStatus()).not.toBe(ConnectionStatus.DISCONNECTED);
+    await cm.disconnect();
+  });
+
+  it('keeps the rotation to a fresh channel when a fresh pairing meets the conflict, with no retry', async () => {
+    const cm = new ConnectionManager({
+      dappMetadata: { name: 'Fresh pairing', url: 'https://fresh.invalid' },
+    });
+    const firstChannel = cm.getChannelId();
+    nextJoinError = new Error(CONFLICT);
+    vi.useFakeTimers();
+
+    await cm.getConnectionURI();
+
+    expect(cm.getChannelId()).not.toBe(firstChannel);
+    const current = latestMockSocket;
+    const joins = joinCalls(current);
+    expect(joins).toBeGreaterThanOrEqual(1);
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(joinCalls(current)).toBe(joins);
+  });
+
+  it('cancels a waiting retry when disconnect() arrives', async () => {
+    const { cm, socket } = await pairedManager();
+    vi.useFakeTimers();
+    socket.emit('error', new Error(CONFLICT));
+    await vi.advanceTimersByTimeAsync(1000);
+    const before = joinCalls(socket);
+
+    await cm.disconnect();
+    const afterDisconnect = joinCalls(socket);
+    await vi.advanceTimersByTimeAsync(300000);
+
+    expect(afterDisconnect).toBeGreaterThanOrEqual(before);
+    expect(joinCalls(socket)).toBe(afterDisconnect);
+    expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+  });
+
+  it('cancels a waiting retry when newConnection() arrives', async () => {
+    const { cm, socket } = await pairedManager();
+    vi.useFakeTimers();
+    socket.emit('error', new Error(CONFLICT));
+    await vi.advanceTimersByTimeAsync(1000);
+
+    await cm.resetForNewChannel();
+    const afterReset = joinCalls(socket);
+    const fresh = latestMockSocket;
+    await vi.advanceTimersByTimeAsync(300000);
+
+    expect(joinCalls(socket)).toBe(afterReset);
+    expect(joinCalls(fresh)).toBe(0);
+  });
+});

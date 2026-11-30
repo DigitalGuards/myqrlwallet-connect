@@ -1168,6 +1168,62 @@ scenario(
 );
 
 scenario(
+  'redelivery (b): a half-open socket: the relay refuses the first rejoin, the retry gets the answer in the list and the pending approval resolves by itself',
+  async () => {
+    const keepalive = [RELAY_CONFIG.RELAY_PING_INTERVAL_MS, RELAY_CONFIG.RELAY_PING_TIMEOUT_MS];
+    // Short keepalive values for this scenario's relay only: the relay reaps a
+    // silent socket after about 1.8 s instead of 24 s.
+    RELAY_CONFIG.RELAY_PING_INTERVAL_MS = 300;
+    RELAY_CONFIG.RELAY_PING_TIMEOUT_MS = 1500;
+    try {
+      await restartRelay();
+      const { dapp, wallet } = await pairedSession();
+      const gaps = [];
+      dapp.on('message_gap', (gap) => gaps.push(gap));
+      wallet.hold = true;
+      const approval = dapp.request(SEND_TX);
+      await waitFor(() => wallet.held.length === 1, 'the wallet to hold the request');
+
+      // The relay's socket to the dApp stops hearing from the page and swallows
+      // what it writes, and it is never told that the client is gone.
+      const clientSocket = dapp.connectionManager.socketClient.socket;
+      const serverSocket = relay.io.sockets.sockets.get(clientSocket.id);
+      assert.ok(serverSocket, 'the relay socket of the dApp');
+      const transport = serverSocket.conn.transport;
+      transport.removeAllListeners('close');
+      transport.removeAllListeners('error');
+      transport.send = () => {
+        transport.writable = false;
+        setImmediate(() => {
+          transport.writable = true;
+          transport.emit('drain');
+          transport.emit('ready');
+        });
+      };
+
+      // The approval answer is written into the dead socket and lost to the page.
+      await wallet.releaseHeld();
+      await sleep(100);
+      clientSocket.io.engine.close();
+
+      assert.equal(await approval, TX_HASH, 'the approval resolves by itself');
+      assert.ok(
+        dapp.events.errors.some((text) => /already connected/.test(String(text))),
+        'the relay refused the first rejoin'
+      );
+      assert.deepEqual(gaps, [], 'nothing was lost');
+      assert.equal(dapp.events.disconnect.length, 0, 'no teardown');
+      assert.equal(wallet.methods.filter((m) => m === 'qrl_sendTransaction').length, 1);
+      assert.equal(dapp.isPaired(), true);
+      wallet.close();
+    } finally {
+      [RELAY_CONFIG.RELAY_PING_INTERVAL_MS, RELAY_CONFIG.RELAY_PING_TIMEOUT_MS] = keepalive;
+    }
+  },
+  REDELIVERY_ON
+);
+
+scenario(
   'redelivery (c): the wallet direction: a request written to a detached wallet socket is opened once after the wallet rejoins',
   async () => {
     const { dapp, wallet } = await pairedSession({ redelivery: true });

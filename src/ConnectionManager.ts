@@ -26,6 +26,7 @@ import {
   SESSION_TTL_MS,
   WALLET_UNRESPONSIVE_MS,
   RECONNECT_WALLET_PROBE_MS,
+  REJOIN_RETRY_DELAYS_MS,
   PROTOCOL_VERSION,
   classifyRpcMethod,
   isCurrentQrlAddress,
@@ -474,6 +475,10 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   // Relay redelivery receiver state of the current channel; born and discarded
   // with it (invalidateSessionWork), restored from the stored record.
   private delivery: DeliveryState | null = null;
+  // A retry of the rejoin of a paired session that the relay refused with the
+  // participant conflict (it still believes in the previous dApp socket).
+  private rejoinRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private rejoinRetryAttempt = 0;
   private sessionCreatedAt = Date.now();
   private sessionGeneration = 0;
   private consecutiveDecryptFailures = 0;
@@ -586,6 +591,12 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         this.dropUnrestorableSession();
         return;
       }
+      // The automatic rejoin of a paired session met the previous dApp socket,
+      // which the relay still believes in. Retry instead of giving up. A fresh
+      // pairing has no key exchange yet and keeps its own rotation to a new channel.
+      if (this.keyExchange?.areKeysExchanged() && this.isDappParticipantConflictError(err)) {
+        this.scheduleRejoinRetry();
+      }
       this.emit('error', err);
     });
 
@@ -640,6 +651,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       this.handleSessionTerminated(true);
       return;
     }
+    this.clearRejoinRetry();
     this.walletPresent = result.participants.includes('wallet');
     for (const message of result.bufferedMessages) {
       this.enqueueRelayMessage(message, context, false);
@@ -698,6 +710,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     // the epoch. The restore's own bookkeeping does not, so a restore that
     // settles while this call waits for the lock does not abort the pairing.
     const lifecycleEpoch = ++this.lifecycleEpoch;
+    this.clearRejoinRetry();
     if (!(await this.acquireSessionOwnership())) {
       throw new SessionOwnedByAnotherTabError();
     }
@@ -974,6 +987,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         return false;
       }
 
+      this.clearRejoinRetry();
       // The relay roster tells us up front whether the wallet is present, so
       // this does not wait for a participants_changed event.
       if (participants.includes('wallet')) {
@@ -1004,9 +1018,53 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         return false;
       }
       logError('ConnectionManager', 'Reconnect failed:', err);
+      // The conflict clears when the relay reaps the previous socket: retry on a
+      // bounded schedule. When it is used up the outcome is today's.
+      if (this.isDappParticipantConflictError(err) && this.scheduleRejoinRetry()) return false;
       this.setStatus(ConnectionStatus.DISCONNECTED, 'wallet_away');
       return false;
     }
+  }
+
+  /**
+   * Wait for the next delay of REJOIN_RETRY_DELAYS_MS and rejoin the paired
+   * channel then. Returns true when a retry is waiting, false when the schedule
+   * is used up (it then starts over for the next incident).
+   */
+  private scheduleRejoinRetry(): boolean {
+    if (this.rejoinRetryTimer) return true;
+    const delay = REJOIN_RETRY_DELAYS_MS[this.rejoinRetryAttempt];
+    if (delay === undefined) {
+      this.rejoinRetryAttempt = 0;
+      return false;
+    }
+    this.rejoinRetryAttempt++;
+    const epoch = this.lifecycleEpoch;
+    const socketClient = this.socketClient;
+    log('ConnectionManager', `Rejoin refused by a stale dApp socket; retrying in ${delay}ms`);
+    this.rejoinRetryTimer = setTimeout(() => {
+      this.rejoinRetryTimer = null;
+      if (
+        this.lifecycleEpoch !== epoch ||
+        this.socketClient !== socketClient ||
+        !this.keyExchange?.areKeysExchanged()
+      ) {
+        return;
+      }
+      this.setStatus(ConnectionStatus.RECONNECTING);
+      this.walletPresent = false;
+      void this.joinAndSettle();
+    }, delay);
+    return true;
+  }
+
+  /** Cancel a waiting retry. `reset` also starts the schedule over. */
+  private clearRejoinRetry(reset = true): void {
+    if (this.rejoinRetryTimer) {
+      clearTimeout(this.rejoinRetryTimer);
+      this.rejoinRetryTimer = null;
+    }
+    if (reset) this.rejoinRetryAttempt = 0;
   }
 
   /**
@@ -1390,6 +1448,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
    */
   async resetForNewChannel(): Promise<void> {
     this.lifecycleEpoch++;
+    this.clearRejoinRetry();
     this.clearUnresponsiveTimer();
     this.clearReconnectProbe();
     this.walletPresent = false;
@@ -1462,6 +1521,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
 
   async disconnect(): Promise<void> {
     this.lifecycleEpoch++;
+    this.clearRejoinRetry();
     this.clearUnresponsiveTimer();
     this.clearReconnectProbe();
     this.walletPresent = false;
@@ -2155,6 +2215,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     this.sessionGeneration++;
     this.deferredDesync = null;
     this.delivery = null;
+    this.clearRejoinRetry();
     // Advance the generation before wiping the retired handshake so stale
     // async continuations fail their context check. reset() zeroizes any
     // live ML-KEM secret-key buffer held by a pre-SYNACK KeyExchange.
