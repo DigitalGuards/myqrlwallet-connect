@@ -2,7 +2,7 @@ import { describe, it, expect, assert, vi, beforeEach, afterEach } from 'vitest'
 import EventEmitter from 'eventemitter3';
 import { ConnectionStatus, KeyExchangeMessageType } from '../src/types.js';
 import type { KeyExchange } from '../src/KeyExchange.js';
-import type { JoinResult } from '../src/SocketClient.js';
+import type { DeliveryHooks, JoinResult } from '../src/SocketClient.js';
 import * as qrUri from '../src/utils/qrUri.js';
 import { at } from './helpers.js';
 import { malformed } from './helpers/malformed.js';
@@ -153,6 +153,11 @@ class MockSocketClient extends EventEmitter {
 
   channelKeys = new Map<string, string>();
   setPublicKey = vi.fn();
+  hooks: DeliveryHooks | null = null;
+  setDeliveryHooks = vi.fn((hooks: DeliveryHooks | null) => {
+    this.hooks = hooks;
+  });
+  confirmDelivery = vi.fn((_channelId: string, _epoch: string, _through: number) => true);
   setChannelPublicKey = vi.fn((channelId: string, key: string) => {
     this.channelKeys.set(channelId, key);
   });
@@ -192,6 +197,12 @@ class MockSocketClient extends EventEmitter {
   getChannelId() {
     return this.channelId;
   }
+  // Membership as the real client reports it: the relay acknowledged the join.
+  // The mock treats a set channel id on a connected socket as acknowledged.
+  isMember = vi.fn((channelId: string) => this.connected && this.channelId === channelId);
+  isJoinApplied = vi.fn((channelId: string) => this.connected && this.channelId === channelId);
+  isJoinInFlight = vi.fn(() => false);
+  whenJoinSettled = vi.fn(() => Promise.resolve());
 }
 
 class MockKeyExchange extends EventEmitter {
@@ -549,6 +560,649 @@ describe('ConnectionManager desync teardown', () => {
       // One failure, a success, one failure: never two in a row.
       expect(terminated).not.toHaveBeenCalled();
       expect(cm.isPaired()).toBe(true);
+    });
+  });
+
+  describe('relay redelivery receiver (RFC-0002)', () => {
+    const EPOCH = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const CONFLICT_TEXT = 'A dapp participant is already connected';
+
+    function numbered(cm: ConnectionManager, number: number, epoch = EPOCH) {
+      return { ...walletCiphertext(cm), deliveryEpoch: epoch, deliveryNumber: number };
+    }
+
+    function ack(socket: MockSocketClient, cm: ConnectionManager, through: number, epoch = EPOCH) {
+      return socket.hooks?.onJoinAck(cm.getChannelId(), { epoch, through }, []);
+    }
+
+    function stubStorage(writes: string[], order: string[] = []): void {
+      const values = new Map<string, string>();
+      vi.stubGlobal('localStorage', {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          order.push('persist');
+          writes.push(value);
+          values.set(key, value);
+        },
+        removeItem: (key: string) => values.delete(key),
+      });
+      vi.stubGlobal('navigator', { locks: fakeLockManager() });
+    }
+
+    const response = (id: string): string =>
+      JSON.stringify({ type: 'jsonrpc', jsonrpc: '2.0', id, result: '0x1' });
+
+    it('claims the stored state in the join, and nothing for a channel without state', async () => {
+      const { cm, socket } = await pairedManager();
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: null, last: 0 });
+      ack(socket, cm, 3);
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: EPOCH, last: 3 });
+      expect(socket.hooks?.claim('another-channel')).toEqual({ epoch: null, last: 0 });
+    });
+
+    it('drops a number it already accounts for before any open or failure count', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockRejectedValue(new Error('AEAD tag failed'));
+      const terminated = vi.fn();
+      cm.on('session_terminated', terminated);
+      ack(socket, cm, 5);
+
+      // Numbers 4 and 5 are covered. They would fail the open and, twice, end the session.
+      socket.emit('message', numbered(cm, 4));
+      socket.emit('message', numbered(cm, 5));
+      socket.emit('message', numbered(cm, 5));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(kex.decryptMessage).not.toHaveBeenCalled();
+      expect(terminated).not.toHaveBeenCalled();
+      expect(cm.isWalletPresent()).toBe(false);
+    });
+
+    it('moves last with the open and confirms only after the checkpoint write', async () => {
+      const order: string[] = [];
+      const writes: string[] = [];
+      stubStorage(writes, order);
+      const { cm, socket, kex } = await pairedManager();
+      kex.exportPersisted.mockResolvedValue({ ...PERSISTED_KEX });
+      kex.decryptMessage.mockResolvedValue(response('req-1'));
+      socket.confirmDelivery.mockImplementation(() => {
+        order.push('confirm');
+        return true;
+      });
+      cm.on('jsonrpc_response', () => order.push('dispatch'));
+      ack(socket, cm, 0);
+      order.length = 0;
+
+      socket.emit('message', numbered(cm, 1));
+      await vi.waitFor(() => {
+        expect(order).toContain('dispatch');
+      });
+
+      expect(order).toEqual(['persist', 'confirm', 'dispatch']);
+      expect(socket.confirmDelivery).toHaveBeenCalledExactlyOnceWith(cm.getChannelId(), EPOCH, 1);
+      // The confirmation is a relay event: no send number, no encrypted message.
+      expect(kex.encryptMessage).not.toHaveBeenCalled();
+      expect(socket.sendMessage).not.toHaveBeenCalled();
+      const stored: unknown = JSON.parse(at(writes, writes.length - 1));
+      assert(isRecord(stored));
+      expect(stored.delivery).toEqual({ epoch: EPOCH, last: 1 });
+    });
+
+    it('never stores a receive counter without its delivery number, also when a send races the open', async () => {
+      const writes: string[] = [];
+      stubStorage(writes);
+      const { cm, socket, kex } = await pairedManager();
+      let recv = 7;
+      kex.exportPersisted.mockImplementation(() =>
+        Promise.resolve({ ...PERSISTED_KEX, recvSeq: recv })
+      );
+      kex.decryptMessage.mockImplementation(async () => {
+        // The counter moves when the open starts, as in the real KeyExchange the
+        // moment its AEAD open returns, well before the open task ends.
+        recv++;
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        return response('req-1');
+      });
+      ack(socket, cm, 0);
+      writes.length = 0;
+
+      socket.emit('message', numbered(cm, 1));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      // An outbound checkpoint is requested while the open is in flight.
+      void cm.sendJsonRpc({ jsonrpc: '2.0', id: 'out-1', method: 'qrl_blockNumber' });
+      await vi.waitFor(() => {
+        expect(writes.length).toBeGreaterThanOrEqual(2);
+      });
+
+      for (const raw of writes) {
+        const record: unknown = JSON.parse(raw);
+        assert(isRecord(record) && isRecord(record.keyExchange));
+        const delivery = isRecord(record.delivery) ? record.delivery.last : undefined;
+        if (record.keyExchange.recvSeq === 7) expect(delivery).toBeUndefined();
+        else expect(delivery).toBe(1);
+      }
+    });
+
+    it('applies an epoch change, keeps the maximum within an epoch and treats a legacy ack as none', async () => {
+      const { cm, socket } = await pairedManager();
+      ack(socket, cm, 9);
+      ack(socket, cm, 4);
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: EPOCH, last: 9 });
+      ack(socket, cm, 2, 'other-epoch');
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: 'other-epoch', last: 2 });
+      socket.hooks?.onJoinAck(cm.getChannelId(), null, []);
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: null, last: 0 });
+    });
+
+    it('treats an envelope of another epoch or without numbering as unnumbered: opened, never confirmed', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockResolvedValue(response('req-1'));
+      ack(socket, cm, 5);
+
+      socket.emit('message', numbered(cm, 1, 'old-epoch'));
+      socket.emit('message', walletCiphertext(cm));
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledTimes(2);
+      });
+
+      expect(socket.confirmDelivery).not.toHaveBeenCalled();
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: EPOCH, last: 5 });
+    });
+
+    it('lets a failed open consume its number, counts it as before and confirms it', async () => {
+      const writes: string[] = [];
+      stubStorage(writes);
+      const { cm, socket, kex } = await pairedManager();
+      writes.length = 0;
+      kex.decryptMessage.mockRejectedValueOnce(new Error('AEAD tag failed'));
+      const terminated = vi.fn();
+      cm.on('session_terminated', terminated);
+      ack(socket, cm, 0);
+
+      socket.emit('message', numbered(cm, 1));
+      await vi.waitFor(() => {
+        expect(socket.confirmDelivery).toHaveBeenCalledWith(cm.getChannelId(), EPOCH, 1);
+      });
+      // The same frame redelivered at a later join costs no open and no failure.
+      socket.emit('message', numbered(cm, 1));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(kex.decryptMessage).toHaveBeenCalledOnce();
+      expect(terminated).not.toHaveBeenCalled();
+      // A failed open changed no stored state: it is confirmed at once, no write.
+      expect(writes).toEqual([]);
+    });
+
+    it('confirms a handshake-phase envelope that opens nothing', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.exchanged = false;
+      ack(socket, cm, 0);
+
+      socket.emit('message', numbered(cm, 1));
+      await vi.waitFor(() => {
+        expect(socket.confirmDelivery).toHaveBeenCalledWith(cm.getChannelId(), EPOCH, 1);
+      });
+      expect(kex.decryptMessage).not.toHaveBeenCalled();
+    });
+
+    it('sends no confirmation after a failed checkpoint and tears the session down', async () => {
+      const values = new Map<string, string>();
+      let failWrites = false;
+      vi.stubGlobal('localStorage', {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          if (failWrites) throw new Error('quota denied');
+          values.set(key, value);
+        },
+        removeItem: (key: string) => values.delete(key),
+      });
+      vi.stubGlobal('navigator', { locks: fakeLockManager() });
+      const { cm, socket, kex } = await pairedManager();
+      kex.exportPersisted.mockResolvedValue({ ...PERSISTED_KEX });
+      kex.decryptMessage.mockResolvedValue(response('req-1'));
+      const terminated = vi.fn();
+      cm.on('session_terminated', terminated);
+      ack(socket, cm, 0);
+      failWrites = true;
+
+      socket.emit('message', numbered(cm, 1));
+      await vi.waitFor(() => {
+        expect(terminated).toHaveBeenCalledOnce();
+      });
+
+      expect(socket.confirmDelivery).not.toHaveBeenCalled();
+    });
+
+    it('queues the list synchronously in the acknowledgement, ahead of a message that follows', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      const seen: string[] = [];
+      kex.decryptMessage.mockImplementation((ciphertext) => {
+        seen.push(ciphertext);
+        return Promise.resolve(response('req-1'));
+      });
+
+      const consumed = socket.hooks?.onJoinAck(
+        cm.getChannelId(),
+        { epoch: EPOCH, through: 0 },
+        [
+          { ...numbered(cm, 1), message: 'listed-1' },
+          { ...numbered(cm, 2), message: 'listed-2' },
+        ]
+      );
+      // A message event in the same tick as the acknowledgement.
+      socket.emit('message', { ...numbered(cm, 3), message: 'live-3' });
+
+      expect(consumed).toBe('applied');
+      await vi.waitFor(() => {
+        expect(seen).toHaveLength(3);
+      });
+      expect(seen).toEqual(['listed-1', 'listed-2', 'live-3']);
+    });
+
+    it('claims and confirms only what its checkpoint write has returned', async () => {
+      const writes: string[] = [];
+      stubStorage(writes);
+      const { cm, socket, kex } = await pairedManager();
+      let finishExport: () => void = () => undefined;
+      kex.exportPersisted.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finishExport = () => {
+              resolve({ ...PERSISTED_KEX });
+            };
+          })
+      );
+      kex.decryptMessage.mockResolvedValue(response('req-1'));
+      ack(socket, cm, 4);
+
+      socket.emit('message', numbered(cm, 5));
+      await vi.waitFor(() => {
+        expect(kex.exportPersisted).toHaveBeenCalled();
+      });
+
+      // The checkpoint is still awaiting: a rejoin now claims the previous number.
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: EPOCH, last: 4 });
+      expect(socket.confirmDelivery).not.toHaveBeenCalled();
+      // The filter already counts the frame, so a repeat is dropped, and the repeat
+      // confirms nothing while the write of the frame is still awaiting.
+      socket.emit('message', numbered(cm, 5));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(socket.confirmDelivery).not.toHaveBeenCalled();
+
+      finishExport();
+      await vi.waitFor(() => {
+        expect(socket.confirmDelivery).toHaveBeenCalledExactlyOnceWith(cm.getChannelId(), EPOCH, 5);
+      });
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: EPOCH, last: 5 });
+      expect(kex.decryptMessage).toHaveBeenCalledOnce();
+      expect(writes.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('does not claim a frame whose checkpoint failed', async () => {
+      stubStorage([]);
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockResolvedValue(response('req-1'));
+      kex.exportPersisted.mockRejectedValue(new Error('export failed'));
+      const terminated = vi.fn();
+      cm.on('session_terminated', terminated);
+      ack(socket, cm, 4);
+
+      socket.emit('message', numbered(cm, 5));
+      await vi.waitFor(() => {
+        expect(terminated).toHaveBeenCalledOnce();
+      });
+
+      expect(socket.hooks?.claim(cm.getChannelId()).last).not.toBe(5);
+      expect(socket.confirmDelivery).not.toHaveBeenCalled();
+    });
+
+    interface ListEntry {
+      n?: number;
+      epoch?: string;
+      id?: string;
+      clientType?: string;
+    }
+
+    it.each<[string, ListEntry[]]>([
+      ['a number at or below through', [{ n: 3 }]],
+      ['numbers out of order', [{ n: 6 }, { n: 5 }]],
+      ['a repeated number', [{ n: 5 }, { n: 5 }]],
+      ['another epoch', [{ n: 5, epoch: 'other-epoch' }]],
+      ['another channel', [{ n: 5, id: 'another-channel' }]],
+      ['the dApp role', [{ n: 5, clientType: 'dapp' }]],
+      ['an entry without numbering', [{ n: 5 }, {}]],
+    ])('rejects a join list with %s as a whole', async (_name, entries) => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockResolvedValue(response('req-1'));
+      ack(socket, cm, 3);
+
+      const list = entries.map((entry) => {
+        const envelope: Record<string, unknown> = { ...walletCiphertext(cm) };
+        if (entry.n !== undefined) {
+          envelope.deliveryEpoch = entry.epoch ?? EPOCH;
+          envelope.deliveryNumber = entry.n;
+        }
+        if (entry.id !== undefined) envelope.id = entry.id;
+        if (entry.clientType !== undefined) envelope.clientType = entry.clientType;
+        return envelope;
+      });
+      const taken = socket.hooks?.onJoinAck(cm.getChannelId(), { epoch: EPOCH, through: 3 }, list);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(taken).toBe('invalid');
+      expect(kex.decryptMessage).not.toHaveBeenCalled();
+      expect(socket.confirmDelivery).not.toHaveBeenCalled();
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: EPOCH, last: 3 });
+    });
+
+    it('gives a frame from a join list no presence effect and a live frame its usual one', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      kex.decryptMessage.mockResolvedValue(response('req-1'));
+      expect(cm.isWalletPresent()).toBe(false);
+
+      socket.hooks?.onJoinAck(cm.getChannelId(), { epoch: EPOCH, through: 0 }, [numbered(cm, 1)]);
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledOnce();
+      });
+      expect(cm.isWalletPresent()).toBe(false);
+
+      socket.emit('message', numbered(cm, 2));
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledTimes(2);
+      });
+      expect(cm.isWalletPresent()).toBe(true);
+    });
+
+    it('filters the listed copy of a frame whose open failed, so a stale failure cannot end the session', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      const terminated = vi.fn();
+      cm.on('session_terminated', terminated);
+      kex.decryptMessage
+        .mockRejectedValueOnce(new Error('AEAD tag failed'))
+        .mockResolvedValueOnce(response('req-2'))
+        .mockRejectedValueOnce(new Error('AEAD tag failed'));
+      // The confirmation of the failed frame could not be sent.
+      socket.confirmDelivery.mockReturnValue(false);
+      ack(socket, cm, 0);
+
+      socket.emit('message', numbered(cm, 1));
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledOnce();
+      });
+      // A rejoin lists the frame again, plus the next one.
+      socket.hooks?.onJoinAck(cm.getChannelId(), { epoch: EPOCH, through: 0 }, [
+        numbered(cm, 1),
+        numbered(cm, 2),
+      ]);
+      socket.emit('message', numbered(cm, 3));
+      await vi.waitFor(() => {
+        expect(kex.decryptMessage).toHaveBeenCalledTimes(3);
+      });
+
+      // The copy cost no open; two failures never came in a row.
+      expect(terminated).not.toHaveBeenCalled();
+      expect(cm.isPaired()).toBe(true);
+    });
+
+    it('consumes the number of an unusable body in a join list and joins on', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      const seen: string[] = [];
+      kex.decryptMessage.mockImplementation((ciphertext) => {
+        seen.push(ciphertext);
+        return Promise.resolve(response('req-1'));
+      });
+      ack(socket, cm, 0);
+      socket.confirmDelivery.mockClear();
+
+      const taken = socket.hooks?.onJoinAck(cm.getChannelId(), { epoch: EPOCH, through: 0 }, [
+        { ...numbered(cm, 1), message: 42 },
+        { ...numbered(cm, 2), message: 'good-2' },
+      ]);
+      await vi.waitFor(() => {
+        expect(seen).toEqual(['good-2']);
+      });
+
+      expect(taken).toBe('applied');
+      const through = socket.confirmDelivery.mock.calls.map((call) => call[2]);
+      expect(through).toEqual([1, 2]);
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: EPOCH, last: 2 });
+    });
+
+    it('consumes a live numbered frame with an unusable body, confirms it and covers it in the next claim', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      ack(socket, cm, 0);
+
+      socket.emit('message', { ...numbered(cm, 1), message: ['not', 'a', 'body'] });
+      await vi.waitFor(() => {
+        expect(socket.confirmDelivery).toHaveBeenCalledWith(cm.getChannelId(), EPOCH, 1);
+      });
+
+      expect(kex.decryptMessage).not.toHaveBeenCalled();
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: EPOCH, last: 1 });
+      // A repeat is filtered and an unnumbered malformed envelope is still dropped.
+      socket.emit('message', { ...numbered(cm, 1), message: true });
+      socket.emit('message', { ...walletCiphertext(cm), message: 7 });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(socket.confirmDelivery).toHaveBeenCalledOnce();
+    });
+
+    it('confirms at the end of an applied answer a frame whose write returned after the claim was captured', async () => {
+      const writes: string[] = [];
+      stubStorage(writes);
+      const { cm, socket, kex } = await pairedManager();
+      kex.exportPersisted.mockResolvedValue({ ...PERSISTED_KEX });
+      kex.decryptMessage.mockResolvedValue(response('req-1'));
+      ack(socket, cm, 0);
+      // The claim of the rejoin in flight is captured now: last 0.
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: EPOCH, last: 0 });
+
+      // The frame's write returns before the relay answers the join.
+      socket.emit('message', numbered(cm, 1));
+      await vi.waitFor(() => {
+        expect(socket.confirmDelivery).toHaveBeenCalledWith(cm.getChannelId(), EPOCH, 1);
+      });
+      socket.confirmDelivery.mockClear();
+
+      // The answer arrives with through 0 (the claim was 0). The client skipped the
+      // earlier confirmation as inactive, so the answer's end must send it again.
+      socket.hooks?.onJoinAck(cm.getChannelId(), { epoch: EPOCH, through: 0 }, [numbered(cm, 1)]);
+
+      expect(socket.confirmDelivery).toHaveBeenCalledExactlyOnceWith(cm.getChannelId(), EPOCH, 1);
+    });
+
+    it('reports four distinct outcomes for a join answer', async () => {
+      const { cm, socket } = await pairedManager();
+      const id = cm.getChannelId();
+
+      expect(socket.hooks?.onJoinAck(id, null, [])).toBe('legacy');
+      expect(socket.hooks?.onJoinAck(id, { epoch: EPOCH, through: 0 }, [])).toBe('applied');
+      expect(socket.hooks?.onJoinAck('another-channel', { epoch: EPOCH, through: 0 }, [])).toBe(
+        'not-applied'
+      );
+      expect(
+        socket.hooks?.onJoinAck(id, { epoch: EPOCH, through: 0 }, [{ message: 'no stamp' }])
+      ).toBe('invalid');
+    });
+
+    it('applies nothing of a join answer during a retirement and joins again at once when the retirement fails', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      const E2 = 'b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2';
+      const seen: string[] = [];
+      kex.decryptMessage.mockImplementation((ciphertext) => {
+        seen.push(ciphertext);
+        return Promise.resolve(response('req-1'));
+      });
+      ack(socket, cm, 5);
+      const outcomes: unknown[] = [];
+      let joins = 0;
+      socket.channelId = null;
+      socket.joinChannel.mockImplementation((channelId: string) => {
+        joins++;
+        socket.channelId = channelId;
+        // The relay restarted: a new epoch. The first join is the retirement's.
+        const list =
+          joins === 1
+            ? []
+            : [
+                { ...numbered(cm, 1, E2), message: 'frame-1' },
+                { ...numbered(cm, 2, E2), message: 'frame-2' },
+              ];
+        outcomes.push(socket.hooks?.onJoinAck(channelId, { epoch: E2, through: 0 }, list));
+        return Promise.resolve({
+          bufferedMessages: [],
+          channelPublicKey: null,
+          participants: ['wallet'],
+          terminated: false,
+        });
+      });
+      // The close times out: the retirement fails and the session stays.
+      socket.closeChannel.mockImplementation(() => {
+        socket.channelId = null;
+        return Promise.resolve(false);
+      });
+
+      await expect(cm.disconnect()).rejects.toThrow('Unable to retire the relay channel');
+
+      expect(outcomes).toEqual(['not-applied', 'applied']);
+      await vi.waitFor(() => {
+        expect(seen).toEqual(['frame-1', 'frame-2']);
+      });
+      expect(socket.hooks?.claim(cm.getChannelId())).toEqual({ epoch: E2, last: 2 });
+      expect(cm.isPaired()).toBe(true);
+    });
+
+    it('waits for a join in flight before a request sends, and sends after its answer', async () => {
+      const { cm, socket } = await pairedManager();
+      let answer: () => void = () => undefined;
+      socket.isJoinApplied.mockReturnValue(false);
+      socket.isJoinInFlight.mockReturnValue(true);
+      socket.whenJoinSettled.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            answer = () => {
+              socket.isJoinInFlight.mockReturnValue(false);
+              socket.isJoinApplied.mockReturnValue(true);
+              resolve();
+            };
+          })
+      );
+      const joinsBefore = socket.joinChannel.mock.calls.length;
+      let settled = false;
+      const joined = cm.ensureChannelJoined().then((value) => {
+        settled = true;
+        return value;
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(settled).toBe(false);
+      expect(socket.sendMessage).not.toHaveBeenCalled();
+      expect(socket.joinChannel.mock.calls.length).toBe(joinsBefore);
+
+      answer();
+      await expect(joined).resolves.toBe(true);
+      expect(socket.joinChannel.mock.calls.length).toBe(joinsBefore);
+    });
+
+    it('rejects a request when the join in flight is refused, and keeps the session', async () => {
+      const { cm, socket } = await pairedManager();
+      const terminated = vi.fn();
+      cm.on('session_terminated', terminated);
+      let refuse: () => void = () => undefined;
+      socket.isJoinApplied.mockReturnValue(false);
+      socket.isJoinInFlight.mockReturnValue(true);
+      socket.whenJoinSettled.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            refuse = () => {
+              socket.isJoinInFlight.mockReturnValue(false);
+              resolve();
+            };
+          })
+      );
+      socket.joinChannel.mockImplementation(() => Promise.reject(new Error(CONFLICT_TEXT)));
+      const joined = cm.ensureChannelJoined();
+
+      refuse();
+
+      await expect(joined).resolves.toBe(false);
+      expect(terminated).not.toHaveBeenCalled();
+      expect(socket.closeChannel).not.toHaveBeenCalled();
+      expect(cm.isPaired()).toBe(true);
+    });
+
+    it('touches nothing when the session ended while a request waited for a join in flight', async () => {
+      const { cm, socket } = await pairedManager();
+      let wake: () => void = () => undefined;
+      socket.isJoinApplied.mockReturnValue(false);
+      socket.isJoinInFlight.mockReturnValue(true);
+      socket.whenJoinSettled.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            wake = resolve;
+          })
+      );
+      const waiting = cm.ensureChannelJoined();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      await cm.disconnect();
+      expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+      const statuses: ConnectionStatus[] = [];
+      cm.on('status_changed', (status) => statuses.push(status));
+      const joinsBefore = socket.joinChannel.mock.calls.length;
+      socket.isJoinInFlight.mockReturnValue(false);
+      wake();
+
+      await expect(waiting).resolves.toBe(false);
+      expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+      expect(statuses).toEqual([]);
+      expect(socket.joinChannel.mock.calls.length).toBe(joinsBefore);
+    });
+
+    it('sends no encrypted message from a socket whose join the relay has not acknowledged', async () => {
+      const { cm, socket, kex } = await pairedManager();
+      const terminated = vi.fn();
+      cm.on('session_terminated', terminated);
+      socket.isMember.mockReturnValue(false);
+
+      await expect(
+        cm.sendJsonRpc({ jsonrpc: '2.0', id: 'out-1', method: 'qrl_blockNumber' })
+      ).rejects.toThrow('has not acknowledged the join');
+
+      // No send number was reserved, nothing left, no teardown.
+      expect(kex.encryptMessage).not.toHaveBeenCalled();
+      expect(socket.sendMessage).not.toHaveBeenCalled();
+      expect(terminated).not.toHaveBeenCalled();
+      expect(socket.closeChannel).not.toHaveBeenCalled();
+    });
+
+    it('restores the stored delivery state and claims it before the first join', async () => {
+      const values = installBrowserStorage();
+      const record: unknown = JSON.parse(storedSession());
+      assert(isRecord(record));
+      record.delivery = { epoch: EPOCH, last: 12 };
+      values.set('@qrlwallet/connect:session', JSON.stringify(record));
+      const cm = new ConnectionManager({
+        dappMetadata: { name: 'Stored dApp', url: 'https://stored.invalid' },
+      });
+      const socket = latestMockSocket;
+
+      expect(socket.hooks?.claim(STORED_CHANNEL)).toEqual({ epoch: EPOCH, last: 12 });
+      await cm.disconnect();
+    });
+
+    it('reads an invalid stored delivery state as none', async () => {
+      const values = installBrowserStorage();
+      const record: unknown = JSON.parse(storedSession());
+      assert(isRecord(record));
+      record.delivery = { epoch: 'bad epoch!', last: -1 };
+      values.set('@qrlwallet/connect:session', JSON.stringify(record));
+      const cm = new ConnectionManager({
+        dappMetadata: { name: 'Stored dApp', url: 'https://stored.invalid' },
+      });
+      const socket = latestMockSocket;
+
+      expect(socket.hooks?.claim(STORED_CHANNEL)).toEqual({ epoch: null, last: 0 });
+      await cm.disconnect();
     });
   });
 
@@ -2685,5 +3339,283 @@ describe('ConnectionManager retirement survives the wallet goodbye', () => {
     expect(socket.disconnect).not.toHaveBeenCalled();
     close.acknowledge();
     await done;
+  });
+});
+
+describe('ConnectionManager rejoin retry after a participant conflict', () => {
+  const CONFLICT = 'A dapp participant is already connected';
+  const JOIN_AT_MS = [2000, 6000, 14000, 30000, 60000];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    nextJoinError = null;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function joinCalls(socket: MockSocketClient): number {
+    return socket.joinChannel.mock.calls.length;
+  }
+
+  it('retries the automatic rejoin of a paired session and ends connected when the conflict clears', async () => {
+    const { cm, socket } = await pairedManager();
+    const base = joinCalls(socket);
+    vi.useFakeTimers();
+
+    // The automatic rejoin was refused by the stale previous socket.
+    socket.emit('error', new Error(CONFLICT));
+    expect(joinCalls(socket)).toBe(base);
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(joinCalls(socket)).toBe(base);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(joinCalls(socket)).toBe(base + 1);
+    expect(cm.getStatus()).toBe(ConnectionStatus.CONNECTED);
+    // The retry sends nothing encrypted and consumes no send number.
+    expect(latestMockKex.encryptMessage).not.toHaveBeenCalled();
+    expect(socket.sendMessage).not.toHaveBeenCalled();
+    // The schedule starts over after a success: nothing is waiting.
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(joinCalls(socket)).toBe(base + 1);
+  });
+
+  it('retries at 2, 6, 14, 30 and 60 seconds on the automatic path, then stays reconnecting as in 5.4.0', async () => {
+    const { cm, socket } = await pairedManager();
+    const base = joinCalls(socket);
+    socket.joinChannel.mockImplementation(() => Promise.reject(new Error(CONFLICT)));
+    vi.useFakeTimers();
+    const events: unknown[] = [];
+    cm.on('disconnect_reason', (reason) => events.push(reason));
+
+    socket.emit('error', new Error(CONFLICT));
+    for (const [index, at] of JOIN_AT_MS.entries()) {
+      await vi.advanceTimersByTimeAsync(at - (JOIN_AT_MS[index - 1] ?? 0));
+      expect(joinCalls(socket)).toBe(base + index + 1);
+    }
+
+    // The old outcome of this path: no event, no new status, the session kept.
+    expect(cm.getStatus()).toBe(ConnectionStatus.RECONNECTING);
+    expect(cm.getDisconnectReason()).toBeNull();
+    expect(events).toEqual([]);
+    await vi.advanceTimersByTimeAsync(300000);
+    expect(joinCalls(socket)).toBe(base + JOIN_AT_MS.length);
+    expect(cm.isPaired()).toBe(true);
+  });
+
+  it('retries at 2, 6, 14, 30 and 60 seconds on an explicit join, then ends with wallet_away and stops', async () => {
+    const { cm, socket } = await pairedManager();
+    const base = joinCalls(socket);
+    socket.joinChannel.mockImplementation(() => Promise.reject(new Error(CONFLICT)));
+    socket.channelId = null;
+    vi.useFakeTimers();
+
+    // A request's join (ensureChannelJoined) is refused.
+    await expect(cm.ensureChannelJoined()).resolves.toBe(false);
+    for (const [index, at] of JOIN_AT_MS.entries()) {
+      expect(joinCalls(socket)).toBe(base + index + 1);
+      await vi.advanceTimersByTimeAsync(at - (JOIN_AT_MS[index - 1] ?? 0));
+    }
+
+    expect(joinCalls(socket)).toBe(base + JOIN_AT_MS.length + 1);
+    expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+    expect(cm.getDisconnectReason()).toBe('wallet_away');
+    await vi.advanceTimersByTimeAsync(300000);
+    expect(joinCalls(socket)).toBe(base + JOIN_AT_MS.length + 1);
+    expect(cm.isPaired()).toBe(true);
+  });
+
+  it('ends a refused explicit join as wallet_away after an automatic chain was used up', async () => {
+    const { cm, socket } = await pairedManager();
+    socket.joinChannel.mockImplementation(() => Promise.reject(new Error(CONFLICT)));
+    vi.useFakeTimers();
+    const statuses: ConnectionStatus[] = [];
+    cm.on('status_changed', (status) => statuses.push(status));
+
+    // An automatic chain is used up: reconnecting, no event.
+    socket.emit('error', new Error(CONFLICT));
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(cm.getStatus()).toBe(ConnectionStatus.RECONNECTING);
+    expect(statuses).not.toContain(ConnectionStatus.DISCONNECTED);
+    const joins = joinCalls(socket);
+
+    // Then a request's join is refused: it ends as in 5.4.0, once, with no schedule.
+    socket.channelId = null;
+    await expect(cm.ensureChannelJoined()).resolves.toBe(false);
+
+    expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+    expect(cm.getDisconnectReason()).toBe('wallet_away');
+    expect(statuses.filter((status) => status === ConnectionStatus.DISCONNECTED)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(300000);
+    expect(joinCalls(socket)).toBe(joins + 1);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(cm.isPaired()).toBe(true);
+  });
+
+  it('does not start a second schedule when the last refusal reaches both the error listener and the join', async () => {
+    const { cm, socket } = await pairedManager();
+    const base = joinCalls(socket);
+    socket.joinChannel.mockImplementation(() => {
+      const err = new Error(CONFLICT);
+      // The refusal reaches the socket error listener and the join's catch.
+      socket.emit('error', err);
+      return Promise.reject(err);
+    });
+    vi.useFakeTimers();
+
+    socket.emit('error', new Error(CONFLICT));
+    await vi.advanceTimersByTimeAsync(600000);
+
+    // Five retries, no sixth join, no timer left.
+    expect(joinCalls(socket)).toBe(base + JOIN_AT_MS.length);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(cm.getStatus()).toBe(ConnectionStatus.RECONNECTING);
+  });
+
+  it('cancels a waiting retry and resets the count when an automatic rejoin succeeds', async () => {
+    const { cm, socket } = await pairedManager();
+    vi.useFakeTimers();
+    socket.emit('error', new Error(CONFLICT));
+    expect(vi.getTimerCount()).toBe(1);
+    const joins = joinCalls(socket);
+
+    // The socket reconnected by itself and its automatic rejoin succeeded.
+    socket.emit('reconnected', {
+      bufferedMessages: [],
+      channelPublicKey: null,
+      participants: ['wallet'],
+      terminated: false,
+    });
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(joinCalls(socket)).toBe(joins);
+    expect(cm.getStatus()).toBe(ConnectionStatus.CONNECTED);
+    // The count started over: a new incident gets the full schedule again.
+    socket.emit('error', new Error(CONFLICT));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(joinCalls(socket)).toBe(joins + 1);
+  });
+
+  it('does not retry a join failure that is not the conflict', async () => {
+    const { cm, socket } = await pairedManager();
+    const base = joinCalls(socket);
+    vi.useFakeTimers();
+
+    socket.emit('error', new Error('Relay returned a malformed join acknowledgement'));
+    await vi.advanceTimersByTimeAsync(120000);
+
+    expect(joinCalls(socket)).toBe(base);
+    expect(cm.getStatus()).not.toBe(ConnectionStatus.DISCONNECTED);
+  });
+
+  it('retries the rejoin of a restored stored session that meets the conflict', async () => {
+    const values = installBrowserStorage();
+    values.set(STORAGE_KEY, storedSession());
+    const cm = new ConnectionManager({
+      dappMetadata: { name: 'Stored retry', url: 'https://stored-retry.invalid' },
+    });
+    const socket = latestMockSocket;
+    const hydrate = vi.mocked(
+      (await import('../src/KeyExchange.js')).KeyExchange
+    ).sessionFromPersisted;
+    hydrate.mockResolvedValue(malformed(undefined));
+    nextJoinError = new Error(CONFLICT);
+    vi.useFakeTimers();
+
+    const restored = cm.reconnect();
+    await vi.advanceTimersByTimeAsync(10);
+    await expect(restored).resolves.toBe(false);
+    expect(cm.getStatus()).toBe(ConnectionStatus.RECONNECTING);
+    expect(joinCalls(socket)).toBe(1);
+    // The hydrated session is paired.
+    latestMockKex.exchanged = true;
+    await vi.advanceTimersByTimeAsync(2000);
+
+    expect(joinCalls(socket)).toBe(2);
+    expect(cm.getStatus()).not.toBe(ConnectionStatus.DISCONNECTED);
+    await cm.disconnect();
+  });
+
+  it('keeps the rotation to a fresh channel when a fresh pairing meets the conflict, with no retry', async () => {
+    const cm = new ConnectionManager({
+      dappMetadata: { name: 'Fresh pairing', url: 'https://fresh.invalid' },
+    });
+    const firstChannel = cm.getChannelId();
+    nextJoinError = new Error(CONFLICT);
+    vi.useFakeTimers();
+
+    await cm.getConnectionURI();
+
+    expect(cm.getChannelId()).not.toBe(firstChannel);
+    const current = latestMockSocket;
+    const joins = joinCalls(current);
+    expect(joins).toBeGreaterThanOrEqual(1);
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(joinCalls(current)).toBe(joins);
+  });
+
+  it('cancels a waiting retry when disconnect() arrives', async () => {
+    const { cm, socket } = await pairedManager();
+    vi.useFakeTimers();
+    socket.emit('error', new Error(CONFLICT));
+    await vi.advanceTimersByTimeAsync(1000);
+    const before = joinCalls(socket);
+
+    await cm.disconnect();
+    const afterDisconnect = joinCalls(socket);
+    await vi.advanceTimersByTimeAsync(300000);
+
+    expect(afterDisconnect).toBeGreaterThanOrEqual(before);
+    expect(joinCalls(socket)).toBe(afterDisconnect);
+    expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+  });
+
+  it('cancels a waiting retry when newConnection() arrives', async () => {
+    const { cm, socket } = await pairedManager();
+    vi.useFakeTimers();
+    socket.emit('error', new Error(CONFLICT));
+    await vi.advanceTimersByTimeAsync(1000);
+
+    await cm.resetForNewChannel();
+    const afterReset = joinCalls(socket);
+    const fresh = latestMockSocket;
+    await vi.advanceTimersByTimeAsync(300000);
+
+    expect(joinCalls(socket)).toBe(afterReset);
+    expect(joinCalls(fresh)).toBe(0);
+  });
+
+  it('schedules no retry for a join refused during a retirement; the regular join after it follows the schedule', async () => {
+    const { cm, socket } = await pairedManager();
+    const base = joinCalls(socket);
+    vi.useFakeTimers();
+    // The retirement's own join is refused with the conflict and the socket
+    // reports it the way the real client does for an automatic join.
+    socket.channelId = null;
+    socket.joinChannel.mockImplementation(() => {
+      const err = new Error(CONFLICT);
+      socket.emit('error', err);
+      return Promise.reject(err);
+    });
+
+    const disconnecting = cm.disconnect();
+    const outcome = disconnecting.then(
+      () => null,
+      (err: unknown) => err
+    );
+    await vi.advanceTimersByTimeAsync(10);
+    expect(await outcome).toMatchObject({ message: 'Unable to retire the relay channel' });
+    // The retirement's join and the regular join after it.
+    const afterFailure = joinCalls(socket);
+    expect(afterFailure).toBe(base + 2);
+
+    // No retry belongs to the retirement; the regular join runs the schedule once.
+    await vi.advanceTimersByTimeAsync(300000);
+    expect(joinCalls(socket)).toBe(afterFailure + JOIN_AT_MS.length);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

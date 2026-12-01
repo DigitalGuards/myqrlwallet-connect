@@ -16,6 +16,11 @@ export const MAX_RELAY_URL_LENGTH = 2048;
 // backgrounded wallet is not torn down, but short enough to avoid an
 // indefinite "reconnecting…" hang when the wallet is genuinely gone.
 export const RECONNECT_WALLET_PROBE_MS = 12 * 1000; // 12 seconds
+// Waits before each retry of the rejoin of a paired session that the relay refused
+// because it still believes in the previous dApp socket (production: ping interval
+// 4 s plus 20 s timeout). The sum outlasts that window. After the last retry the
+// outcome is today's: disconnected, reason wallet_away, session kept.
+export const REJOIN_RETRY_DELAYS_MS = [2000, 4000, 8000, 16000, 30000] as const;
 export {
   formatQrlAddressFingerprint,
   isCurrentQrlAddress,

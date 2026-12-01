@@ -43,6 +43,13 @@ export interface DAppSession {
   chainId: string;
   createdAt: number;
   lastActivity: number;
+  /**
+   * Relay redelivery receiver state (docs/RFC-0002-RELAY-REDELIVERY.md): the
+   * relay epoch and the highest delivery number this record's receive counter
+   * accounts for. It is written in the same write as the receive counter. Absent
+   * or invalid reads as no state.
+   */
+  delivery?: { epoch: string; last: number };
 }
 
 /** Pending JSON-RPC request awaiting wallet response */
@@ -88,6 +95,9 @@ export interface RelayMessage {
   clientType: 'dapp' | 'wallet';
   message: string | object;
   seq?: number;
+  /** Redelivery numbering the relay adds for a receiver that joined with it. */
+  deliveryEpoch?: string;
+  deliveryNumber?: number;
 }
 
 /** Connection state */

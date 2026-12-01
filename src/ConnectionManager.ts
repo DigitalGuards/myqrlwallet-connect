@@ -12,13 +12,21 @@ import {
   type PersistedSession,
   type SynAckMessage,
 } from './KeyExchange.js';
-import { SocketClient, RelayJoinRefusedError, type JoinResult } from './SocketClient.js';
+import {
+  SocketClient,
+  RelayJoinRefusedError,
+  isDeliveryEpoch,
+  isDeliveryNumber,
+  type JoinResult,
+  type RedeliveryAck,
+} from './SocketClient.js';
 import {
   DEFAULT_RELAY_URL,
   STORAGE_KEY_PREFIX,
   SESSION_TTL_MS,
   WALLET_UNRESPONSIVE_MS,
   RECONNECT_WALLET_PROBE_MS,
+  REJOIN_RETRY_DELAYS_MS,
   PROTOCOL_VERSION,
   classifyRpcMethod,
   isCurrentQrlAddress,
@@ -172,6 +180,41 @@ function isRelayMessage(v: unknown): v is RelayMessage {
       isRecord(v.message))
   );
 }
+
+interface DeliveryStamp {
+  epoch: string;
+  number: number;
+}
+
+/** The redelivery numbering of an envelope, or null when it has none or it is malformed. */
+function deliveryStampOf(data: {
+  deliveryEpoch?: unknown;
+  deliveryNumber?: unknown;
+}): DeliveryStamp | null {
+  const epoch: unknown = data.deliveryEpoch;
+  const number: unknown = data.deliveryNumber;
+  if (!isDeliveryEpoch(epoch) || !isDeliveryNumber(number, 1)) return null;
+  return { epoch, number };
+}
+
+/**
+ * Receiver state of the current channel (RFC-0002 rules C1 to C9). `last` is the
+ * in-memory mark the filter (C4) uses. `durable` is the highest number whose
+ * handling is complete, which for a ciphertext means its checkpoint write has
+ * returned. Only `durable` goes on the wire (join claim and confirmations): the
+ * relay treats a same-epoch claim as a confirmation.
+ */
+interface DeliveryState {
+  channelId: string;
+  epoch: string | null;
+  last: number;
+  durable: number;
+}
+
+type OpenOutcome =
+  | { kind: 'ok'; decrypted: string; skipped: number; moved: boolean }
+  | { kind: 'open-failed'; error: unknown; moved: boolean }
+  | { kind: 'persist-failed'; error: unknown };
 
 /** Wire `type` strings mapped back to the MessageType enum, no assertions. */
 const MESSAGE_TYPE_BY_VALUE: Record<string, MessageType | undefined> = Object.fromEntries(
@@ -331,6 +374,14 @@ function parseStoredSession(raw: string): DAppSession | null {
   ) {
     return null;
   }
+  // Optional (5.5.0): a value that is not a valid delivery state reads as none.
+  const rawDelivery: unknown = v.delivery;
+  const delivery =
+    isRecord(rawDelivery) &&
+    isDeliveryEpoch(rawDelivery.epoch) &&
+    isDeliveryNumber(rawDelivery.last, 0)
+      ? { epoch: rawDelivery.epoch, last: rawDelivery.last }
+      : undefined;
   return {
     version: 5,
     channelId: v.channelId,
@@ -341,6 +392,7 @@ function parseStoredSession(raw: string): DAppSession | null {
     createdAt: v.createdAt,
     lastActivity: v.lastActivity,
     ...(dappPublicKey === undefined ? {} : { dappPublicKey }),
+    ...(delivery === undefined ? {} : { delivery }),
   };
 }
 
@@ -430,6 +482,18 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   // The retirement ends the session when it succeeds. When it ends without
   // retiring, this teardown still has to run.
   private deferredDesync: SessionWorkContext | null = null;
+  // Relay redelivery receiver state of the current channel; born and discarded
+  // with it (invalidateSessionWork), restored from the stored record.
+  private delivery: DeliveryState | null = null;
+  // A retry of the rejoin of a paired session that the relay refused with the
+  // participant conflict (it still believes in the previous dApp socket).
+  private rejoinRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private rejoinRetryAttempt = 0;
+  // Which kind of join the retries belong to: the automatic rejoin after a socket
+  // reconnect keeps its state when the schedule is used up (as in 5.4.0), an
+  // explicit join (a stored or resumed session, a request's join) ends in
+  // wallet_away.
+  private rejoinRetryOrigin: 'auto' | 'explicit' = 'explicit';
   private sessionCreatedAt = Date.now();
   private sessionGeneration = 0;
   private consecutiveDecryptFailures = 0;
@@ -500,6 +564,12 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     const socketClient = this.socketClient;
     const isCurrentSocket = (): boolean => this.socketClient === socketClient;
 
+    socketClient.setDeliveryHooks({
+      claim: (channelId) => this.deliveryClaimFor(channelId),
+      onJoinAck: (channelId, redelivery, messages) =>
+        this.applyJoinAck(socketClient, channelId, redelivery, messages),
+    });
+
     socketClient.on('reconnected', (result) => {
       void this.handleAutoReconnected(socketClient, result);
     });
@@ -535,6 +605,13 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         // never be joined again by this record.
         this.dropUnrestorableSession();
         return;
+      }
+      // The automatic rejoin of a paired session met the previous dApp socket,
+      // which the relay still believes in. Retry; giving up comes only after the
+      // schedule is used up. A fresh
+      // pairing has no key exchange yet and keeps its own rotation to a new channel.
+      if (this.keyExchange?.areKeysExchanged() && this.isDappParticipantConflictError(err)) {
+        this.scheduleRejoinRetry('auto');
       }
       this.emit('error', err);
     });
@@ -590,6 +667,12 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       this.handleSessionTerminated(true);
       return;
     }
+    // A not-applied answer is not a join (see joinAndSettle).
+    if (!socketClient.isJoinApplied(context.channelId)) {
+      warn('ConnectionManager', 'Rejoin answer was not applied; the session is not joined');
+      return;
+    }
+    this.clearRejoinRetry();
     this.walletPresent = result.participants.includes('wallet');
     for (const message of result.bufferedMessages) {
       this.enqueueRelayMessage(message, context, false);
@@ -648,6 +731,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     // the epoch. The restore's own bookkeeping does not, so a restore that
     // settles while this call waits for the lock does not abort the pairing.
     const lifecycleEpoch = ++this.lifecycleEpoch;
+    this.clearRejoinRetry();
     if (!(await this.acquireSessionOwnership())) {
       throw new SessionOwnedByAnotherTabError();
     }
@@ -847,6 +931,12 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     this.sessionCreatedAt = latest.createdAt;
 
     this.invalidateSessionWork();
+    this.delivery = {
+      channelId: latest.channelId,
+      epoch: latest.delivery?.epoch ?? null,
+      last: latest.delivery?.last ?? 0,
+      durable: latest.delivery?.last ?? 0,
+    };
     const restoreGeneration = this.sessionGeneration;
     const restoreChannelId = this.channelId;
     const restoreSocketClient = this.socketClient;
@@ -901,7 +991,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
    * Assumes channelId and a hydrated keyExchange are already in place, and
    * that the caller has reset walletPresent + set RECONNECTING status.
    */
-  private async joinAndSettle(): Promise<boolean> {
+  private async joinAndSettle(origin: 'auto' | 'explicit' = 'explicit'): Promise<boolean> {
     const context = this.captureSessionWorkContext();
     if (!context) return false;
     context.socketClient.connect();
@@ -919,6 +1009,13 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         return false;
       }
 
+      // A not-applied answer (a retirement was running, or the session changed)
+      // is not a join: nothing of it was queued, and numbered frames stay dropped.
+      if (!context.socketClient.isJoinApplied(context.channelId)) {
+        warn('ConnectionManager', 'Join answer was not applied; the session is not joined');
+        return false;
+      }
+      this.clearRejoinRetry();
       // The relay roster tells us up front whether the wallet is present, so
       // this does not wait for a participants_changed event.
       if (participants.includes('wallet')) {
@@ -949,9 +1046,64 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         return false;
       }
       logError('ConnectionManager', 'Reconnect failed:', err);
+      // The conflict clears when the relay reaps the previous socket: retry on a
+      // bounded schedule. When it is used up the outcome is today's.
+      if (this.isDappParticipantConflictError(err) && this.scheduleRejoinRetry(origin))
+        return false;
+      // Used up: the old outcome of the path. An automatic rejoin stays as it was
+      // in 5.4.0 (reconnecting, no event). An explicit join ends as wallet_away.
+      if (this.isDappParticipantConflictError(err) && origin === 'auto') {
+        return false;
+      }
       this.setStatus(ConnectionStatus.DISCONNECTED, 'wallet_away');
       return false;
     }
+  }
+
+  /**
+   * Wait for the next delay of REJOIN_RETRY_DELAYS_MS and rejoin the paired
+   * channel then. Returns true when a retry is waiting, false when the schedule
+   * is used up (it then starts over for the next incident).
+   */
+  private scheduleRejoinRetry(origin: 'auto' | 'explicit'): boolean {
+    if (this.rejoinRetryTimer) return true;
+    // A disconnect() or reset that is retiring the channel owns the outcome. A
+    // refused join of its own must not leave a retry that fires after it failed.
+    if (this.retirementsRunning > 0) return true;
+    const delay = REJOIN_RETRY_DELAYS_MS[this.rejoinRetryAttempt];
+    // Used up. The count is not reset here: a refusal that reaches both the
+    // socket error listener and the join's catch must not start a new schedule.
+    // It starts over after a successful join or a cancel.
+    if (delay === undefined) return false;
+    if (this.rejoinRetryAttempt === 0) this.rejoinRetryOrigin = origin;
+    this.rejoinRetryAttempt++;
+    const epoch = this.lifecycleEpoch;
+    const socketClient = this.socketClient;
+    log('ConnectionManager', `Rejoin refused by a stale dApp socket; retrying in ${delay}ms`);
+    this.rejoinRetryTimer = setTimeout(() => {
+      this.rejoinRetryTimer = null;
+      if (
+        this.lifecycleEpoch !== epoch ||
+        this.socketClient !== socketClient ||
+        this.retirementsRunning > 0 ||
+        !this.keyExchange?.areKeysExchanged()
+      ) {
+        return;
+      }
+      this.setStatus(ConnectionStatus.RECONNECTING);
+      this.walletPresent = false;
+      void this.joinAndSettle(this.rejoinRetryOrigin);
+    }, delay);
+    return true;
+  }
+
+  /** Cancel a waiting retry. `reset` also starts the schedule over. */
+  private clearRejoinRetry(reset = true): void {
+    if (this.rejoinRetryTimer) {
+      clearTimeout(this.rejoinRetryTimer);
+      this.rejoinRetryTimer = null;
+    }
+    if (reset) this.rejoinRetryAttempt = 0;
   }
 
   /**
@@ -1040,8 +1192,28 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
    */
   async ensureChannelJoined(): Promise<boolean> {
     if (this.keyExchange?.areKeysExchanged()) {
-      if (this.socketClient.isConnected() && this.socketClient.getChannelId()) {
-        return true;
+      const socketClient = this.socketClient;
+      const keyExchange = this.keyExchange;
+      const channelId = this.channelId;
+      const epoch = this.lifecycleEpoch;
+      // Joined means the relay acknowledged the join on this transport and its
+      // answer was applied. A set channel id is not enough: it is set before the
+      // relay answers, and a send in that window would leave an unjoined socket.
+      if (socketClient.isJoinApplied(channelId)) return true;
+      if (socketClient.isJoinInFlight()) {
+        await socketClient.whenJoinSettled();
+        // A disconnect or a session end may have completed during the wait. Then
+        // this call belongs to a session that is gone and touches nothing.
+        if (
+          this.lifecycleEpoch !== epoch ||
+          this.socketClient !== socketClient ||
+          this.keyExchange !== keyExchange ||
+          this.channelId !== channelId ||
+          !keyExchange.areKeysExchanged()
+        ) {
+          return false;
+        }
+        if (socketClient.isJoinApplied(channelId)) return true;
       }
       this.setStatus(ConnectionStatus.RECONNECTING);
       this.walletPresent = false;
@@ -1335,6 +1507,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
    */
   async resetForNewChannel(): Promise<void> {
     this.lifecycleEpoch++;
+    this.clearRejoinRetry();
     this.clearUnresponsiveTimer();
     this.clearReconnectProbe();
     this.walletPresent = false;
@@ -1352,6 +1525,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       if (this.sessionEndsObserved === endsBefore) {
         this.retirementsRunning--;
         await this.runDeferredDesync();
+        await this.rejoinAfterFailedRetirement();
         // A transient failure (network, timeout, a live participant): keep the
         // stored session and the tab's ownership so a later attempt can retire it.
         throw new Error('Unable to retire the previous relay channel', { cause: err });
@@ -1376,6 +1550,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     if (!relayRetired && this.sessionEndsObserved !== endsBefore) relayRetired = true;
     if (retirement.hadRelayChannel && !relayRetired) {
       await this.runDeferredDesync();
+      await this.rejoinAfterFailedRetirement();
       throw new Error('Unable to retire the previous relay channel');
     }
 
@@ -1407,6 +1582,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
 
   async disconnect(): Promise<void> {
     this.lifecycleEpoch++;
+    this.clearRejoinRetry();
     this.clearUnresponsiveTimer();
     this.clearReconnectProbe();
     this.walletPresent = false;
@@ -1446,6 +1622,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     }
     if (hadRelayChannel && !relayRetired) {
       await this.runDeferredDesync();
+      await this.rejoinAfterFailedRetirement();
       throw new Error('Unable to retire the relay channel');
     }
 
@@ -1479,11 +1656,25 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   private enqueueRelayMessage(
     data: unknown,
     context: SessionWorkContext,
-    settleConnection = true
+    settleConnection = true,
+    presence = true
   ): void {
     // Single validation funnel for both live socket messages and relay-buffered
     // backlog: nothing past this point handles an unshaped envelope.
     if (!isRelayMessage(data)) {
+      // A numbered envelope of this channel with an unusable body consumes its
+      // number in queue order. Anything else malformed is dropped.
+      const stamp = this.unusableNumberedEnvelope(data, context);
+      if (stamp) {
+        this.messageQueue = this.messageQueue
+          .then(() => {
+            this.consumeUnusableBody(stamp, context);
+          })
+          .catch((err: unknown) => {
+            logError('ConnectionManager', 'messageQueue handler error:', err);
+          });
+        return;
+      }
       warn('ConnectionManager', 'Dropping malformed relay envelope');
       return;
     }
@@ -1495,7 +1686,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     // malformed JSON) does not leave the queue in a rejected state and
     // silently starve every subsequent message on the channel.
     this.messageQueue = this.messageQueue
-      .then(() => this.handleRelayMessage(data, context))
+      .then(() => this.handleRelayMessage(data, context, presence))
       .then(() => {
         if (
           settleConnection &&
@@ -1512,11 +1703,229 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       });
   }
 
-  private async handleRelayMessage(data: RelayMessage, context: SessionWorkContext): Promise<void> {
-    if (!this.isSessionWorkCurrent(context)) return;
-    this.walletPresent = true;
-    this.clearReconnectProbe();
+  /**
+   * The state the next join claims (RFC-0002 C1): the live state of this channel,
+   * else the stored record's, else none.
+   */
+  private deliveryClaimFor(channelId: string): { epoch: string | null; last: number } {
+    if (this.delivery?.channelId === channelId) {
+      return { epoch: this.delivery.epoch, last: this.delivery.durable };
+    }
+    const stored = this.pendingRestore;
+    if (stored?.channelId === channelId && stored.delivery) {
+      return { epoch: stored.delivery.epoch, last: stored.delivery.last };
+    }
+    return { epoch: null, last: 0 };
+  }
 
+  /**
+   * Runs synchronously inside the join acknowledgement (RFC-0002 C2 and C3): the
+   * state is updated and the listed messages are queued before any message event
+   * that follows the acknowledgement. Returns true when the list was queued here.
+   */
+  private applyJoinAck(
+    socketClient: SocketClient,
+    channelId: string,
+    redelivery: RedeliveryAck | null,
+    messages: unknown[]
+  ): 'applied' | 'legacy' | 'not-applied' | 'invalid' {
+    if (this.socketClient !== socketClient || this.channelId !== channelId) return 'not-applied';
+    const context = this.captureSessionWorkContext();
+    if (context?.socketClient !== socketClient || context.channelId !== channelId) {
+      return 'not-applied';
+    }
+    // A retirement ends the session itself; it neither applies nor confirms. The
+    // session gets a regular join again if the retirement leaves it in place.
+    if (this.retirementsRunning > 0) return 'not-applied';
+    if (!redelivery) {
+      this.delivery = { channelId, epoch: null, last: 0, durable: 0 };
+      return 'legacy';
+    }
+    // Nothing of a list that fails validation is queued, applied or confirmed.
+    if (!this.isValidJoinList(messages, channelId, redelivery)) {
+      warn('ConnectionManager', 'Dropping an invalid redelivery list');
+      return 'invalid';
+    }
+    const current: DeliveryState =
+      this.delivery?.channelId === channelId
+        ? this.delivery
+        : { channelId, epoch: null, last: 0, durable: 0 };
+    this.delivery =
+      current.epoch === redelivery.epoch
+        ? {
+            channelId,
+            epoch: current.epoch,
+            last: Math.max(current.last, redelivery.through),
+            durable: Math.max(current.durable, redelivery.through),
+          }
+        : {
+            channelId,
+            epoch: redelivery.epoch,
+            last: redelivery.through,
+            durable: redelivery.through,
+          };
+    // Listed frames are old by definition: they say nothing about the wallet
+    // being here now, so they carry no presence effect.
+    for (const message of messages) this.enqueueRelayMessage(message, context, false, false);
+    // A frame whose checkpoint returned between the claim and this answer is
+    // above what the relay holds: confirm it now, or no later event would.
+    if (this.delivery.epoch !== null && this.delivery.durable > redelivery.through) {
+      socketClient.confirmDelivery(channelId, this.delivery.epoch, this.delivery.durable);
+    }
+    return 'applied';
+  }
+
+  /**
+   * Every listed entry is a wallet envelope of this channel, numbered in the
+   * acknowledged epoch, strictly ascending, above `through`.
+   */
+  private isValidJoinList(
+    messages: unknown[],
+    channelId: string,
+    redelivery: RedeliveryAck
+  ): boolean {
+    let previous = redelivery.through;
+    for (const message of messages) {
+      // Identity, stamp and order decide. A body this library cannot use is not a
+      // reason to reject the list: its number is consumed when it is queued.
+      if (!isRecord(message)) return false;
+      if (message.id !== channelId || message.clientType !== 'wallet') return false;
+      const stamp = deliveryStampOf(message);
+      if (stamp?.epoch !== redelivery.epoch || stamp.number <= previous) return false;
+      previous = stamp.number;
+    }
+    return true;
+  }
+
+  /**
+   * An envelope of this channel and role with a valid delivery stamp whose body
+   * this library cannot use (not a string or an object). Its number is consumed
+   * in queue order so a later join does not list it forever.
+   */
+  private unusableNumberedEnvelope(
+    data: unknown,
+    context: SessionWorkContext
+  ): DeliveryStamp | null {
+    if (!isRecord(data)) return null;
+    if (data.id !== context.channelId || data.clientType !== 'wallet') return null;
+    return deliveryStampOf(data);
+  }
+
+  private consumeUnusableBody(stamp: DeliveryStamp, context: SessionWorkContext): void {
+    if (!this.isSessionWorkCurrent(context)) return;
+    const state = this.delivery;
+    if (
+      state?.channelId === context.channelId &&
+      state.epoch === stamp.epoch &&
+      stamp.number <= state.last
+    ) {
+      return;
+    }
+    warn('ConnectionManager', 'Dropping an envelope with an unusable body; its number is consumed');
+    if (this.markDelivered(context, stamp)) {
+      this.settleDurable(context, stamp);
+      this.confirmDelivered(context);
+    }
+  }
+
+  /** C6: `last` moves to the number of an envelope of the current epoch, never back. */
+  private markDelivered(context: SessionWorkContext, stamp: DeliveryStamp): boolean {
+    const state = this.delivery;
+    if (
+      !state ||
+      !this.isSessionWorkCurrent(context) ||
+      state.channelId !== context.channelId ||
+      state.epoch !== stamp.epoch ||
+      stamp.number <= state.last
+    ) {
+      return false;
+    }
+    state.last = stamp.number;
+    return true;
+  }
+
+  /**
+   * The handling of `stamp` is complete (for a ciphertext: its checkpoint write
+   * has returned), so a claim or a confirmation may cover it.
+   */
+  private settleDurable(context: SessionWorkContext, stamp: DeliveryStamp): void {
+    const state = this.delivery;
+    if (
+      !state ||
+      !this.isSessionWorkCurrent(context) ||
+      state.channelId !== context.channelId ||
+      state.epoch !== stamp.epoch
+    ) {
+      return;
+    }
+    state.durable = Math.max(state.durable, Math.min(stamp.number, state.last));
+  }
+
+  /** C8: confirm what was processed. Outside the encrypted channel: no send number. */
+  private confirmDelivered(context: SessionWorkContext): void {
+    const state = this.delivery;
+    if (
+      state?.epoch == null ||
+      state.durable < 1 ||
+      state.channelId !== context.channelId ||
+      !this.isSessionWorkCurrent(context)
+    ) {
+      return;
+    }
+    context.socketClient.confirmDelivery(context.channelId, state.epoch, state.durable);
+  }
+
+  /** Run a task after every earlier persistence task and before every later one. */
+  private runOnPersistenceQueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.persistenceQueue.then(task);
+    this.persistenceQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  private async handleRelayMessage(
+    data: RelayMessage,
+    context: SessionWorkContext,
+    presence: boolean
+  ): Promise<void> {
+    if (!this.isSessionWorkCurrent(context)) return;
+    // C4: a number the receiver already accounts for is dropped first, before
+    // any presence effect and before any open, so a repeat costs no failure.
+    const stamp = deliveryStampOf(data);
+    const state = this.delivery;
+    if (
+      stamp &&
+      state?.channelId === context.channelId &&
+      state.epoch === stamp.epoch &&
+      stamp.number <= state.last
+    ) {
+      return;
+    }
+    const confirmable = await this.handleRelayMessageBody(data, context, stamp, presence);
+    if (!confirmable || !stamp || !this.isSessionWorkCurrent(context)) return;
+    // C6 and C8 for every envelope that did not open a ciphertext: handshake
+    // messages, a ciphertext ignored before the handshake, a failed open.
+    if (this.markDelivered(context, stamp)) {
+      this.settleDurable(context, stamp);
+      this.confirmDelivered(context);
+    }
+  }
+
+  /** Returns false when the envelope must not be confirmed (a failed checkpoint). */
+  private async handleRelayMessageBody(
+    data: RelayMessage,
+    context: SessionWorkContext,
+    stamp: DeliveryStamp | null,
+    presence: boolean
+  ): Promise<boolean> {
+    // A live frame shows the wallet is here now. A frame from a join list is
+    // old by definition and shows nothing.
+    if (presence) {
+      this.walletPresent = true;
+      this.clearReconnectProbe();
+    }
     const message = data.message;
 
     if (isRecord(message)) {
@@ -1537,70 +1946,100 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         } else {
           warn('ConnectionManager', 'Dropping malformed SYNACK');
         }
-        return;
+        return true;
       }
       if (
         message.type === KeyExchangeMessageType.SYN ||
         message.type === KeyExchangeMessageType.ACK
       ) {
         warn('ConnectionManager', `Unexpected ${message.type} on dApp side, ignoring`);
-        return;
+        return true;
       }
     }
 
-    if (typeof message === 'string' && context.keyExchange.areKeysExchanged()) {
-      // The failure counter is scoped STRICTLY to the AEAD open. JSON.parse
-      // errors or a throwing consumer listener reached via
-      // handleDecryptedMessage happen after recvSeq advanced and say nothing
-      // about stream health, so they must not count toward a teardown.
+    if (typeof message !== 'string' || !context.keyExchange.areKeysExchanged()) return true;
+
+    // The open, the mark of the delivery number and the checkpoint run as one
+    // task on the persistence queue (RFC-0002 C7). An outbound checkpoint then
+    // sees both counters advanced or neither, so no stored record holds a
+    // receive counter without its delivery number or the reverse.
+    //
+    // The failure counter is scoped STRICTLY to the AEAD open. JSON.parse
+    // errors or a throwing consumer listener reached via handleDecryptedMessage
+    // happen after recvSeq advanced and say nothing about stream health, so
+    // they must not count toward a teardown.
+    const outcome = await this.runOnPersistenceQueue(async (): Promise<OpenOutcome> => {
       let decrypted: string;
       let skipped = 0;
       try {
         decrypted = await context.keyExchange.decryptMessage(message, (count) => {
           skipped = count;
         });
-      } catch (err) {
-        if (!this.isSessionWorkCurrent(context)) return;
-        logError('ConnectionManager', 'Failed to decrypt message:', err);
-        this.consecutiveDecryptFailures++;
-        if (this.consecutiveDecryptFailures >= ConnectionManager.MAX_DECRYPT_FAILURES) {
-          await this.teardownDesyncedSession(context);
-        }
-        return;
+      } catch (error) {
+        // A failed open still consumes the number (C6): one bad frame that the
+        // relay redelivers at two joins must not end the session.
+        const moved = stamp ? this.markDelivered(context, stamp) : false;
+        // The frame is consumed: its copy, listed again whenever the confirmation
+        // could not be sent, is filtered here and cannot add to the failure count.
+        if (stamp && moved) this.settleDurable(context, stamp);
+        return { kind: 'open-failed', error, moved };
       }
-      if (!this.isSessionWorkCurrent(context)) return;
-      this.consecutiveDecryptFailures = 0;
+      const moved = stamp ? this.markDelivered(context, stamp) : false;
       try {
         // The AEAD counters advanced; checkpoint them before acting on the
         // plaintext so a reload cannot restore a stale recvSeq and reopen a
         // replay window for ciphertexts the relay has already delivered.
-        await this.persistSession(context);
-      } catch (err) {
-        await this.teardownPersistenceFailedSession(err, context);
-        return;
+        await this.persistSessionNow(context);
+      } catch (error) {
+        return { kind: 'persist-failed', error };
       }
-      if (!this.isSessionWorkCurrent(context)) return;
-      let parsed: unknown;
-      let parseFailed = false;
-      try {
-        parsed = JSON.parse(decrypted);
-      } catch (err) {
-        parseFailed = true;
-        logError('ConnectionManager', 'Failed to handle decrypted message:', err);
+      // The write has returned: from here a claim or a confirmation may cover it.
+      if (stamp && moved) this.settleDurable(context, stamp);
+      return { kind: 'ok', decrypted, skipped, moved };
+    });
+
+    if (outcome.kind === 'open-failed') {
+      if (!this.isSessionWorkCurrent(context)) return false;
+      logError('ConnectionManager', 'Failed to decrypt message:', outcome.error);
+      this.consecutiveDecryptFailures++;
+      // The number was consumed inside the open task. No write is needed for it.
+      if (outcome.moved) this.confirmDelivered(context);
+      if (this.consecutiveDecryptFailures >= ConnectionManager.MAX_DECRYPT_FAILURES) {
+        await this.teardownDesyncedSession(context);
       }
-      if (skipped > 0 && !(isRecord(parsed) && parsed.type === MessageType.TERMINATE)) {
-        this.announceGap(skipped, parsed);
-      }
-      if (!isRecord(parsed)) {
-        if (!parseFailed) warn('ConnectionManager', 'Dropping non-object decrypted payload');
-        return;
-      }
-      try {
-        await this.handleDecryptedMessage(parsed, context);
-      } catch (err) {
-        logError('ConnectionManager', 'Failed to handle decrypted message:', err);
-      }
+      return true;
     }
+    if (outcome.kind === 'persist-failed') {
+      // A failed checkpoint sends no confirmation (C8) and tears down as before.
+      await this.teardownPersistenceFailedSession(outcome.error, context);
+      return false;
+    }
+    if (!this.isSessionWorkCurrent(context)) return false;
+    this.consecutiveDecryptFailures = 0;
+    // C8: the checkpoint has returned, so the relay may drop the entry.
+    if (outcome.moved) this.confirmDelivered(context);
+    const { decrypted, skipped } = outcome;
+    let parsed: unknown;
+    let parseFailed = false;
+    try {
+      parsed = JSON.parse(decrypted);
+    } catch (err) {
+      parseFailed = true;
+      logError('ConnectionManager', 'Failed to handle decrypted message:', err);
+    }
+    if (skipped > 0 && !(isRecord(parsed) && parsed.type === MessageType.TERMINATE)) {
+      this.announceGap(skipped, parsed);
+    }
+    if (!isRecord(parsed)) {
+      if (!parseFailed) warn('ConnectionManager', 'Dropping non-object decrypted payload');
+      return true;
+    }
+    try {
+      await this.handleDecryptedMessage(parsed, context);
+    } catch (err) {
+      logError('ConnectionManager', 'Failed to handle decrypted message:', err);
+    }
+    return true;
   }
 
   /**
@@ -1653,6 +2092,21 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
     // teardown counts: a failed close of the page's own disconnect() does not.
     if (!relayRetired) this.unconfirmedTeardownsObserved++;
     this.handleSessionTerminated(relayRetired);
+  }
+
+  /**
+   * A retirement that ends without ending the session leaves the session in place
+   * with a socket whose join answer was not applied (and, after a failed close,
+   * without a channel). Join again at once through the regular path, so the
+   * session applies an answer before it receives again.
+   */
+  private async rejoinAfterFailedRetirement(): Promise<void> {
+    const context = this.captureSessionWorkContext();
+    if (!context?.keyExchange.areKeysExchanged()) return;
+    if (context.socketClient.isJoinApplied(context.channelId)) return;
+    this.setStatus(ConnectionStatus.RECONNECTING);
+    this.walletPresent = false;
+    await this.joinAndSettle();
   }
 
   /** Run the desync teardown that a retirement put off, when it is still due. */
@@ -1865,6 +2319,12 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       throw new Error('sendEncrypted: not connected');
     }
     this.assertSessionWorkCurrent(context);
+    // No encrypted send leaves a socket whose join the relay has not acknowledged.
+    // Checked before a send number is reserved, so nothing is consumed and no
+    // session is torn down: the caller sees a failed send.
+    if (!context.socketClient.isMember(context.channelId)) {
+      throw new Error('sendEncrypted: the relay has not acknowledged the join of this channel');
+    }
     let encrypted: string;
     try {
       encrypted = await context.keyExchange.encryptMessage(JSON.stringify(message));
@@ -1961,6 +2421,8 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   private invalidateSessionWork(): void {
     this.sessionGeneration++;
     this.deferredDesync = null;
+    this.delivery = null;
+    this.clearRejoinRetry();
     // Advance the generation before wiping the retired handshake so stale
     // async continuations fail their context check. reset() zeroizes any
     // live ML-KEM secret-key buffer held by a pre-SYNACK KeyExchange.
@@ -2046,6 +2508,9 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
       chainId: this.chainId,
       createdAt: this.sessionCreatedAt,
       lastActivity: Date.now(),
+      ...(this.delivery?.channelId === context.channelId && this.delivery.epoch !== null
+        ? { delivery: { epoch: this.delivery.epoch, last: this.delivery.last } }
+        : {}),
     };
 
     try {

@@ -13,6 +13,9 @@
  * relay build that does not.
  *
  * Run: npm run build && QRL_CONNECT_TEST_RELAY_MODULE=<file URL of relayServer.js> node test-e2e-restore.mjs
+ * Optional: HARNESS_REDELIVERY=on|off (relay redelivery switch for the file, default off;
+ * loss scenarios always run with it off, redelivery scenarios with it on),
+ * HARNESS_ONLY=<regex of scenario names>, HARNESS_DEBUG=1 (stack traces).
  */
 
 import { createServer } from 'http';
@@ -24,6 +27,9 @@ if (!relayModule) {
   throw new Error('Set QRL_CONNECT_TEST_RELAY_MODULE to the file URL of the built relayServer.js');
 }
 const { createRelayServer } = await import(relayModule);
+// The relay's configuration object, read when a relay is created. Scenarios that
+// need short keepalive values set them for their own relay and restore them.
+const { CONFIG: RELAY_CONFIG } = await import(new URL('../config/index.js', relayModule).href);
 const {
   QRLConnect,
   ConnectionStatus,
@@ -98,6 +104,10 @@ function lockManagerFor(tab) {
 }
 
 let tabCounter = 0;
+// Every dApp a scenario created. A dApp left behind keeps reconnecting to each
+// later relay on the same port and takes connection slots away from it, so the
+// runner ends all of them after a scenario.
+const createdDapps = [];
 
 /** A browser drops a tab's socket and its Web Locks when the page goes away. */
 function killTab(provider) {
@@ -111,10 +121,17 @@ function killTab(provider) {
 // ── Relay ───────────────────────────────────────────────────────
 
 let relay;
+let relayHttp;
+
+// Relay redelivery switch: HARNESS_REDELIVERY=on runs the file against a relay
+// with redelivery on, anything else with it off. A scenario can force a mode.
+const FILE_MODE = process.env.HARNESS_REDELIVERY === 'on' ? 'on' : 'off';
+let relayMode = FILE_MODE;
 
 async function startRelay() {
   const httpServer = createServer();
-  relay = createRelayServer(httpServer);
+  relayHttp = httpServer;
+  relay = createRelayServer(httpServer, { redeliveryEnabled: relayMode === 'on' });
   await new Promise((resolve) => httpServer.listen(PORT, resolve));
 }
 
@@ -186,7 +203,17 @@ async function preflightRelayEnforcesBinding() {
 // ── Wallet simulator ────────────────────────────────────────────
 
 class Wallet {
-  constructor({ closeOnTerminate, terminateDelayMs = 0, terminateReply = false }) {
+  constructor({
+    closeOnTerminate,
+    terminateDelayMs = 0,
+    terminateReply = false,
+    redelivery = false,
+  }) {
+    // A wallet that takes part in relay redelivery: it sends its state in every
+    // join, discards numbers it already processed and confirms what it handled.
+    this.redelivery = redelivery;
+    this.delivery = { epoch: null, last: 0 };
+    this.received = 0;
     this.terminateReply = terminateReply;
     this.closeOnTerminate = closeOnTerminate;
     this.terminateDelayMs = terminateDelayMs;
@@ -204,16 +231,14 @@ class Wallet {
     const { cid, capability } = await parseConnectionURI(uri);
     this.channelId = dapp.getChannelId();
     this.socket = await rawSocket();
-    const join = await ack(this.socket, 'join_channel', {
-      channelId: this.channelId,
-      clientType: 'wallet',
-    });
+    const join = await ack(this.socket, 'join_channel', this.joinPayload());
     assert.equal(join.success, true, `wallet join failed: ${join.error}`);
     const pk = Uint8Array.from(Buffer.from(join.channelPublicKey, 'base64'));
     const synack = await this.kex.receiveQR(cid, pk, capability);
     capability.fill(0);
+    this.applyJoin(join);
     this.socket.on('message', (data) => {
-      this.chain = this.chain.then(() => this.onMessage(data)).catch(() => undefined);
+      this.enqueue(data);
     });
     const ackReceived = new Promise((resolve) => {
       this.onAckFrame = resolve;
@@ -225,6 +250,71 @@ class Wallet {
     });
     await ackReceived;
     await dapp.once_connected;
+  }
+
+  joinPayload() {
+    const payload = { channelId: this.channelId, clientType: 'wallet' };
+    if (this.redelivery) {
+      payload.redelivery = { v: 1, epoch: this.delivery.epoch, last: this.delivery.last };
+    }
+    return payload;
+  }
+
+  /** Apply a join acknowledgement synchronously: state first, then the list. */
+  applyJoin(join) {
+    if (!this.redelivery) return;
+    const state = join.redelivery;
+    if (!state) {
+      this.delivery = { epoch: null, last: 0 };
+      return;
+    }
+    if (state.epoch !== this.delivery.epoch) {
+      this.delivery = { epoch: state.epoch, last: state.through };
+    } else {
+      this.delivery.last = Math.max(this.delivery.last, state.through);
+    }
+    for (const envelope of join.bufferedMessages ?? []) this.enqueue(envelope);
+  }
+
+  enqueue(data) {
+    this.chain = this.chain.then(() => this.onEnvelope(data)).catch(() => undefined);
+  }
+
+  async onEnvelope(data) {
+    const numbered =
+      this.redelivery && data?.deliveryEpoch !== undefined && data?.deliveryNumber !== undefined;
+    if (
+      numbered &&
+      data.deliveryEpoch === this.delivery.epoch &&
+      data.deliveryNumber <= this.delivery.last
+    ) {
+      return;
+    }
+    try {
+      await this.onMessage(data);
+    } finally {
+      if (numbered && data.deliveryEpoch === this.delivery.epoch) {
+        this.delivery.last = Math.max(this.delivery.last, data.deliveryNumber);
+        this.socket.emit('delivery_ack', {
+          channelId: this.channelId,
+          epoch: this.delivery.epoch,
+          through: this.delivery.last,
+        });
+      }
+    }
+  }
+
+  /** A wallet whose socket died: a new socket joins with the stored state. */
+  async reconnect() {
+    this.socket?.disconnect();
+    this.socket = await rawSocket();
+    const join = await ack(this.socket, 'join_channel', this.joinPayload());
+    assert.equal(join.success, true, `wallet rejoin failed: ${join.error}`);
+    this.applyJoin(join);
+    this.socket.on('message', (data) => {
+      this.enqueue(data);
+    });
+    return join;
   }
 
   async send(plain) {
@@ -245,6 +335,7 @@ class Wallet {
       return;
     }
     if (typeof message !== 'string' || !this.kex.areKeysExchanged()) return;
+    this.received++;
     const plain = JSON.parse(await this.kex.decryptMessage(message));
     if (plain.type === MessageType.TERMINATE) {
       this.terminated = true;
@@ -316,6 +407,7 @@ function newDapp(storageKey, { autoReconnect = false } = {}) {
     if (payload.type === 'error') events.errors.push(payload.data);
   });
   dapp.events = events;
+  createdDapps.push(dapp);
   dapp.tabId = tab;
   dapp.once_connected = new Promise((resolve) => {
     if (dapp.getStatus() === ConnectionStatus.CONNECTED) resolve();
@@ -331,10 +423,11 @@ async function pairedSession({
   closeOnTerminate = true,
   terminateDelayMs = 0,
   terminateReply = false,
+  redelivery = false,
   storageKey = `harness:${++scenarioCounter}`,
 } = {}) {
   const dapp = newDapp(storageKey);
-  const wallet = new Wallet({ closeOnTerminate, terminateDelayMs, terminateReply });
+  const wallet = new Wallet({ closeOnTerminate, terminateDelayMs, terminateReply, redelivery });
   await wallet.pair(dapp);
   const accounts = await dapp.request({ method: 'qrl_requestAccounts' });
   assert.deepEqual(accounts, [WALLET_ADDRESS]);
@@ -370,7 +463,7 @@ async function walletSeesTombstone(wallet) {
 }
 
 const scenarios = [];
-const scenario = (name, run) => scenarios.push({ name, run });
+const scenario = (name, run, options = {}) => scenarios.push({ name, run, options });
 
 scenario('reload restores the session and reaches CONNECTED', async () => {
   const { dapp, wallet, storageKey } = await pairedSession();
@@ -1047,21 +1140,182 @@ scenario(
   }
 );
 
+// ── Relay redelivery (RFC-0002) ────────────────────────────────
+
+const REDELIVERY_ON = { relay: 'on' };
+
+scenario(
+  'redelivery (a): reload at the answer: the restored page gets late_response, sends nothing, the wallet saw the method once, no message_gap',
+  async () => {
+    const { dapp, wallet, storageKey } = await pairedSession();
+    dropIncoming(dapp);
+    dapp.request(SEND_TX).catch(() => undefined);
+    await waitFor(() => wallet.methods.includes('qrl_sendTransaction'), 'the wallet to see the request');
+    // The answer reached a dead listener: the relay handed it over and keeps it.
+    await sleep(150);
+    const receivedBefore = wallet.received;
+    const restored = await reload(dapp, storageKey);
+    const gaps = [];
+    const late = [];
+    restored.on('message_gap', (gap) => gaps.push(gap));
+    const statusAtLate = [];
+    restored.on('late_response', (event) => {
+      late.push(event);
+      statusAtLate.push(restored.getStatus());
+    });
+
+    await waitFor(() => late.length === 1, 'the redelivered answer as late_response');
+    // The list is drained before the page reports CONNECTED.
+    assert.notEqual(statusAtLate[0], ConnectionStatus.CONNECTED);
+
+    assert.equal(late[0].method, 'qrl_sendTransaction');
+    assert.equal(late[0].result, TX_HASH);
+    assert.equal(late[0].error, undefined);
+    assert.deepEqual(gaps, [], 'no gap: nothing was lost');
+    await waitFor(() => restored.getStatus() === ConnectionStatus.CONNECTED, 'CONNECTED');
+    await sleep(300);
+    assert.equal(wallet.received, receivedBefore, 'the restored page sent nothing');
+    assert.equal(wallet.methods.filter((m) => m === 'qrl_sendTransaction').length, 1);
+    assert.equal(restored.events.disconnect.length, 0);
+    assert.equal(restored.isPaired(), true);
+    wallet.close();
+  },
+  REDELIVERY_ON
+);
+
+scenario(
+  'redelivery (b): a half-open socket: the relay refuses the first rejoin, the retry gets the answer in the list and the pending approval resolves by itself',
+  async () => {
+    const keepalive = [RELAY_CONFIG.RELAY_PING_INTERVAL_MS, RELAY_CONFIG.RELAY_PING_TIMEOUT_MS];
+    // Short keepalive values for this scenario's relay only: the relay reaps a
+    // silent socket after about 4.3 s (24 s in production), so the first rejoin
+    // and the first retry are refused and the second retry succeeds.
+    RELAY_CONFIG.RELAY_PING_INTERVAL_MS = 300;
+    RELAY_CONFIG.RELAY_PING_TIMEOUT_MS = 4000;
+    try {
+      await restartRelay();
+      const { dapp, wallet } = await pairedSession();
+      const gaps = [];
+      dapp.on('message_gap', (gap) => gaps.push(gap));
+      wallet.hold = true;
+      const approval = dapp.request(SEND_TX);
+      await waitFor(() => wallet.held.length === 1, 'the wallet to hold the request');
+
+      // The relay's socket to the dApp stops hearing from the page and swallows
+      // what it writes, and it is never told that the client is gone.
+      const clientSocket = dapp.connectionManager.socketClient.socket;
+      const serverSocket = relay.io.sockets.sockets.get(clientSocket.id);
+      assert.ok(serverSocket, 'the relay socket of the dApp');
+      const transport = serverSocket.conn.transport;
+      transport.removeAllListeners('close');
+      transport.removeAllListeners('error');
+      transport.send = () => {
+        transport.writable = false;
+        setImmediate(() => {
+          transport.writable = true;
+          transport.emit('drain');
+          transport.emit('ready');
+        });
+      };
+
+      // The approval answer is written into the dead socket and lost to the page.
+      await wallet.releaseHeld();
+      await sleep(100);
+      clientSocket.io.engine.close();
+
+      assert.equal(await approval, TX_HASH, 'the approval resolves by itself');
+      assert.ok(
+        dapp.events.errors.some((text) => /already connected/.test(String(text))),
+        'the relay refused the first rejoin'
+      );
+      assert.deepEqual(gaps, [], 'nothing was lost');
+      assert.equal(dapp.events.disconnect.length, 0, 'no teardown');
+      assert.equal(wallet.methods.filter((m) => m === 'qrl_sendTransaction').length, 1);
+      assert.equal(dapp.isPaired(), true);
+      wallet.close();
+    } finally {
+      [RELAY_CONFIG.RELAY_PING_INTERVAL_MS, RELAY_CONFIG.RELAY_PING_TIMEOUT_MS] = keepalive;
+    }
+  },
+  REDELIVERY_ON
+);
+
+scenario(
+  'redelivery (c): the wallet direction: a request written to a detached wallet socket is opened once after the wallet rejoins',
+  async () => {
+    const { dapp, wallet } = await pairedSession({ redelivery: true });
+    assert.notEqual(wallet.delivery.epoch, null, 'the wallet negotiated redelivery');
+    // The wallet's socket stops reading: the relay hands the request over and keeps it.
+    wallet.socket.removeAllListeners('message');
+    const before = wallet.methods.length;
+    const hash = dapp.request(SEND_TX);
+    await sleep(300);
+    assert.equal(wallet.methods.length, before, 'the detached wallet saw nothing');
+
+    await wallet.reconnect();
+
+    assert.equal(await hash, TX_HASH);
+    assert.deepEqual(wallet.methods.slice(before), ['qrl_sendTransaction'], 'opened once');
+    // A further round trip still works and the wallet never saw the request again.
+    assert.equal(await dapp.request(SEND_TX), TX_HASH);
+    assert.deepEqual(wallet.methods.slice(before), ['qrl_sendTransaction', 'qrl_sendTransaction']);
+    assert.equal(dapp.events.disconnect.length, 0);
+    wallet.close();
+  },
+  REDELIVERY_ON
+);
+
+scenario(
+  'redelivery (d): a relay restart between two wallet messages: the next message is processed under the new epoch',
+  async () => {
+    const { dapp, wallet } = await pairedSession();
+    assert.equal(await dapp.request(SEND_TX), TX_HASH);
+    const statuses = [];
+    dapp.on('statusChanged', (status) => statuses.push(status));
+
+    // A crash: every connection ends abruptly, so the client sees a transport
+    // close and reconnects by itself (a clean server disconnect would not).
+    relayHttp.closeAllConnections();
+    await restartRelay();
+    await waitFor(() => statuses.length > 0, 'the dApp to notice the restart', 15000);
+    await waitFor(
+      () => dapp.getStatus() === ConnectionStatus.WAITING,
+      `the dApp to rejoin the new relay (statuses ${JSON.stringify(statuses)}, now ${dapp.getStatus()}, errors ${JSON.stringify(dapp.events.errors)})`,
+      15000
+    );
+    await wallet.reconnect();
+    await waitFor(() => dapp.getStatus() === ConnectionStatus.CONNECTED, 'CONNECTED', 15000);
+
+    // The wallet's next message is number 1 of a new epoch. A filter that kept
+    // the old counter would discard it and this request would never settle.
+    assert.equal(await dapp.request(SEND_TX), TX_HASH);
+    assert.equal(dapp.events.disconnect.length, 0);
+    wallet.close();
+  },
+  REDELIVERY_ON
+);
+
 // ── Run ─────────────────────────────────────────────────────────
 
 const TIMEOUT = setTimeout(() => {
-  console.error('E2E RESTORE HARNESS TIMED OUT after 240s');
+  console.error('E2E RESTORE HARNESS TIMED OUT after 420s');
   process.exit(1);
-}, 240000);
+}, 420000);
 
 await startRelay();
 await preflightRelayEnforcesBinding();
 console.log('relay preflight: a keyless dApp join on a bound channel is refused');
 
 let failed = 0;
-for (const { name, run } of scenarios) {
+// The scenarios that assert a gap depend on a loss the relay must not repair.
+const LOSS_SCENARIO = /lost to a closing page|dropped network loses|lost wallet message on the same socket/;
+console.log(`harness relay mode for the file: redelivery ${FILE_MODE}`);
+const ONLY = process.env.HARNESS_ONLY ? new RegExp(process.env.HARNESS_ONLY) : null;
+for (const { name, run, options } of scenarios) {
+  if (ONLY && !ONLY.test(name)) continue;
   storageMap.clear();
   heldLocks.clear();
+  relayMode = options.relay ?? (LOSS_SCENARIO.test(name) ? 'off' : FILE_MODE);
   await restartRelay();
   try {
     // A scenario that waits for an answer that never comes fails by itself
@@ -1078,7 +1332,18 @@ for (const { name, run } of scenarios) {
     console.log(`PASS ${name}`);
   } catch (err) {
     failed++;
-    console.log(`FAIL ${name}\n     ${String(err.message).split('\n')[0]}`);
+    console.log(`FAIL ${name}\n     ${String(err.message).split('\n').slice(0, 6).join('\n     ')}${process.env.HARNESS_DEBUG ? `\n${err.stack}` : ''}`);
+  } finally {
+    // End every dApp instance: its rejoin retry, reconnect probe, unresponsive
+    // timer and resume listeners must not fire into the next scenario's relay.
+    for (const dapp of createdDapps.splice(0)) {
+      const manager = dapp.connectionManager;
+      manager.clearRejoinRetry();
+      manager.clearReconnectProbe();
+      manager.clearUnresponsiveTimer();
+      dapp.teardownResumeListeners();
+      manager.socketClient.disconnect();
+    }
   }
 }
 clearTimeout(TIMEOUT);

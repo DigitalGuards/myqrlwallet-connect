@@ -74,8 +74,78 @@ interface SocketClientEvents {
   error: (err: Error) => void;
 }
 
+/** The relay's redelivery answer to a join (see docs/RFC-0002-RELAY-REDELIVERY.md). */
+export interface RedeliveryAck {
+  epoch: string;
+  /** Highest delivery number the relay holds as confirmed for this direction. */
+  through: number;
+}
+
+/** The receiver state the owner supplies for every join. */
+export interface DeliveryClaim {
+  epoch: string | null;
+  last: number;
+}
+
+/**
+ * Hooks the owner of a SocketClient installs to take part in redelivery.
+ * `claim` is called for every join, including the automatic rejoin. `onJoinAck`
+ * runs synchronously inside the acknowledgement callback, before any `message`
+ * event that follows it, and returns true when it queued the listed messages
+ * itself. It returns one of four outcomes:
+ * - 'applied': the redelivery state was applied and the list queued by the owner
+ *   (the join result's `bufferedMessages` is empty);
+ * - 'legacy': the answer carried no `redelivery`; the caller handles the list as
+ *   before;
+ * - 'not-applied': the owner could not apply the answer (a retirement is running,
+ *   or the socket, channel or session does not match, or the hook threw). The
+ *   list reaches no caller, numbered live frames stay dropped, and the join still
+ *   resolves;
+ * - 'invalid': the list failed validation. Nothing of it was queued and the join
+ *   fails.
+ * @internal
+ */
+export interface DeliveryHooks {
+  claim: (channelId: string) => DeliveryClaim;
+  onJoinAck: (
+    channelId: string,
+    redelivery: RedeliveryAck | null,
+    messages: unknown[]
+  ) => 'applied' | 'legacy' | 'not-applied' | 'invalid';
+}
+
+const DELIVERY_EPOCH_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_DELIVERY_NUMBER = 2 ** 48;
+
+export function isDeliveryEpoch(value: unknown): value is string {
+  return typeof value === 'string' && DELIVERY_EPOCH_PATTERN.test(value);
+}
+
+export function isDeliveryNumber(value: unknown, min: number): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= min &&
+    value <= MAX_DELIVERY_NUMBER
+  );
+}
+
+/** Parse the relay's `redelivery` field. undefined when absent, null when malformed. */
+function parseRedeliveryAck(value: unknown): RedeliveryAck | null | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || value.v !== 1) return null;
+  if (!isDeliveryEpoch(value.epoch) || !isDeliveryNumber(value.through, 0)) return null;
+  return { epoch: value.epoch, through: value.through };
+}
+
 export interface JoinResult {
   bufferedMessages: unknown[];
+  /**
+   * Present when the relay answered with redelivery for this socket and the
+   * owner applied the answer.
+   * @internal
+   */
+  redelivery?: RedeliveryAck;
   /**
    * Base64-encoded KEM public key the relay has bound to this channel.
    * Populated for wallet joins (v3 protocol). `null` if the dApp hasn't
@@ -127,6 +197,24 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
     reject: (error: Error) => void;
     watchdog: ReturnType<typeof setTimeout>;
   } | null = null;
+  private deliveryHooks: DeliveryHooks | null = null;
+  // Redelivery state of the current socket: true only while the latest join
+  // acknowledgement carried `redelivery`. The epoch and number below are what
+  // the relay already holds as confirmed, so a confirmation is sent only when
+  // it moves that number.
+  private redeliveryActive = false;
+  // The channel whose join answer was applied on the current transport. A
+  // numbered frame is dropped before the queue while this is not its channel:
+  // the relay keeps it and lists it at the next join.
+  private joinAppliedFor: string | null = null;
+  // The channel the relay acknowledged this socket as a participant of, on the
+  // current transport. Set by a join acknowledgement, cleared on connect,
+  // disconnect, leave and close. A set channel id alone proves nothing: it is set
+  // before the relay answers.
+  private memberOf: string | null = null;
+  private joinWaiters: (() => void)[] = [];
+  private confirmedEpoch: string | null = null;
+  private confirmedThrough = 0;
   private pendingSends = new Set<PendingSend>();
   private pendingJoinAttempts = new Set<PendingJoinAttempt>();
 
@@ -157,6 +245,32 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
   setChannelPublicKey(channelId: string, publicKeyBase64: string): void {
     SocketClient.assertDappKey(this.clientType, publicKeyBase64);
     this.channelPublicKeys.set(channelId, publicKeyBase64);
+  }
+
+  /**
+   * Install the redelivery hooks of this client's owner.
+   * @internal
+   */
+  setDeliveryHooks(hooks: DeliveryHooks | null): void {
+    this.deliveryHooks = hooks;
+  }
+
+  /**
+   * Confirm that messages up to `through` of `epoch` were processed. A relay
+   * event outside the encrypted channel: it consumes no send number. Returns
+   * true when it was emitted. Nothing is sent without redelivery on the current
+   * socket, for another channel, or when the relay already holds this number.
+   * @internal
+   */
+  confirmDelivery(channelId: string, epoch: string, through: number): boolean {
+    const socket = this.socket;
+    if (!socket?.connected || !this.redeliveryActive || this.channelId !== channelId) return false;
+    if (!isDeliveryEpoch(epoch) || !isDeliveryNumber(through, 1)) return false;
+    if (this.confirmedEpoch === epoch && through <= this.confirmedThrough) return false;
+    this.confirmedEpoch = epoch;
+    this.confirmedThrough = through;
+    socket.emit('delivery_ack', { channelId, epoch, through });
+    return true;
   }
 
   getChannelPublicKey(channelId: string): string | null {
@@ -199,6 +313,9 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
 
     this.socket.on('connect', () => {
       log('Socket', 'Connected to relay');
+      this.joinAppliedFor = null;
+      this.memberOf = null;
+      this.redeliveryActive = false;
       this.emit('connected');
 
       // Re-join channel on reconnect
@@ -239,10 +356,24 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
       this.rejectPendingSends(
         new Error(`Socket disconnected before relay acknowledgement: ${reason}`)
       );
+      this.redeliveryActive = false;
+      this.joinAppliedFor = null;
+      this.memberOf = null;
       this.emit('disconnected', reason);
     });
 
     this.socket.on('message', (data: unknown) => {
+      // A numbered frame before the join answer was applied (a late or ignored
+      // answer, whose list was dropped) would be opened out of order and marked,
+      // and the next claim would release the dropped list. The relay keeps it.
+      if (
+        isRecord(data) &&
+        (data.deliveryEpoch !== undefined || data.deliveryNumber !== undefined) &&
+        data.id !== this.joinAppliedFor
+      ) {
+        warn('Socket', 'Dropping a numbered message received before the join answer was applied');
+        return;
+      }
       log('Socket', 'Relay message received');
       this.emit('message', data);
     });
@@ -292,6 +423,49 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
     } else {
       pending.reject(outcome.error);
     }
+    this.notifyJoinSettled();
+  }
+
+  /**
+   * True while a join request is waiting for its relay answer.
+   * @internal
+   */
+  isJoinInFlight(): boolean {
+    return this.pendingJoin !== null || this.pendingJoinAttempts.size > 0;
+  }
+
+  /**
+   * Resolves when no join is in flight (at once when none is).
+   * @internal
+   */
+  whenJoinSettled(): Promise<void> {
+    if (!this.isJoinInFlight()) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.joinWaiters.push(resolve);
+    });
+  }
+
+  private notifyJoinSettled(): void {
+    if (this.isJoinInFlight()) return;
+    for (const resolve of this.joinWaiters.splice(0)) resolve();
+  }
+
+  /**
+   * True when the relay acknowledged this socket as a participant of the channel
+   * on the current transport. An encrypted send must not leave without it.
+   * @internal
+   */
+  isMember(channelId: string): boolean {
+    return this.socket?.connected === true && this.memberOf === channelId;
+  }
+
+  /**
+   * True when the latest join answer for the channel was applied by the owner
+   * (or the owner takes no part in redelivery).
+   * @internal
+   */
+  isJoinApplied(channelId: string): boolean {
+    return this.isMember(channelId) && this.joinAppliedFor === channelId;
   }
 
   /**
@@ -377,6 +551,7 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
         // confirmed membership.
         if (socket.connected) socket.emit('leave_channel', { channelId });
         this.channelId = null;
+        this.memberOf = null;
       };
       const finish = (outcome: { result: JoinResult } | { error: Error }): void => {
         if (settled) return;
@@ -385,6 +560,7 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
         this.pendingJoinAttempts.delete(pending);
         if ('result' in outcome) resolve(outcome.result);
         else reject(outcome.error);
+        this.notifyJoinSettled();
       };
       const pending: PendingJoinAttempt = {
         timer: setTimeout(() => {
@@ -405,11 +581,19 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
         channelId: string;
         clientType: 'dapp' | 'wallet';
         publicKey?: string;
+        redelivery?: { v: 1; epoch: string | null; last: number };
       } = { channelId, clientType: this.clientType };
       const channelKey = this.clientType === 'dapp' ? this.getChannelPublicKey(channelId) : null;
       if (channelKey) payload.publicKey = channelKey;
+      const hooks = this.deliveryHooks;
+      let claim: DeliveryClaim | null = null;
+      if (hooks) {
+        claim = hooks.claim(channelId);
+        payload.redelivery = { v: 1, epoch: claim.epoch, last: claim.last };
+      }
 
       socket.emit('join_channel', payload, (response: unknown) => {
+        if (settled) return;
         if (!isRecord(response)) {
           abandonJoin();
           finish({ error: new Error('Relay returned a malformed join acknowledgement') });
@@ -447,10 +631,60 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
             finish({ error: new Error('Relay returned an invalid termination status') });
             return;
           }
+          const redelivery = parseRedeliveryAck(response.redelivery);
+          if (redelivery === null) {
+            abandonJoin();
+            finish({ error: new Error('Relay returned an invalid redelivery acknowledgement') });
+            return;
+          }
           log('Socket', `Joined channel ${channelId}`);
+          const messages = Array.isArray(rawMessages) ? rawMessages.slice() : [];
+          // Redelivery bookkeeping and the owner's hook run here, synchronously,
+          // so the listed messages are queued before any `message` event that
+          // follows this acknowledgement is dispatched.
+          let active = false;
+          if (redelivery !== undefined && claim !== null && response.terminated !== true) {
+            active = true;
+            const sentLast = claim.epoch === redelivery.epoch ? claim.last : 0;
+            this.confirmedEpoch = redelivery.epoch;
+            this.confirmedThrough = Math.max(redelivery.through, sentLast);
+          }
+          this.redeliveryActive = active;
+          let outcome: 'applied' | 'legacy' | 'not-applied' | 'invalid' = 'legacy';
+          if (hooks && response.terminated !== true) {
+            try {
+              outcome = hooks.onJoinAck(
+                channelId,
+                active && redelivery ? redelivery : null,
+                messages
+              );
+            } catch (hookError) {
+              logError('Socket', 'Delivery hook failed:', hookError);
+              outcome = 'not-applied';
+            }
+          }
+          if (outcome === 'invalid') {
+            this.redeliveryActive = false;
+            this.joinAppliedFor = null;
+            abandonJoin();
+            finish({ error: new Error('Relay returned an invalid redelivery list') });
+            return;
+          }
+          // The relay has acknowledged this socket as a participant.
+          if (response.terminated !== true) this.memberOf = channelId;
+          if (outcome === 'not-applied') {
+            // The state was not applied and the list reaches no caller. Numbered
+            // live frames stay dropped and with the relay until a regular join
+            // applies its answer. The join itself resolves.
+            this.redeliveryActive = false;
+            this.joinAppliedFor = null;
+          } else {
+            this.joinAppliedFor = channelId;
+          }
           finish({
             result: {
-              bufferedMessages: Array.isArray(rawMessages) ? rawMessages.slice() : [],
+              bufferedMessages: outcome === 'applied' || outcome === 'not-applied' ? [] : messages,
+              ...(active && redelivery && outcome === 'applied' ? { redelivery } : {}),
               channelPublicKey: typeof rawPublicKey === 'string' ? rawPublicKey : null,
               participants,
               terminated: response.terminated === true,
@@ -576,12 +810,15 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
   closeChannel(): Promise<boolean> {
     const channelId = this.channelId;
     this.channelId = null;
+    this.memberOf = null;
+    this.joinAppliedFor = null;
     if (this.pendingJoin) {
       clearTimeout(this.pendingJoin.watchdog);
       this.pendingJoin.reject(new Error('Channel closed before join completed'));
       this.pendingJoin = null;
     }
     this.rejectPendingJoinAttempts(new Error('Channel closed before join completed'));
+    this.notifyJoinSettled();
     if (!this.socket?.connected || !channelId) return Promise.resolve(false);
     return this.flushEmit('close_channel', { channelId });
   }
@@ -600,18 +837,24 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
       this.socket.emit('leave_channel', { channelId: this.channelId });
     }
     this.channelId = null;
+    this.memberOf = null;
+    this.joinAppliedFor = null;
+    this.notifyJoinSettled();
   }
 
   /**
    * Disconnect from the relay.
    */
   disconnect(): void {
+    this.joinAppliedFor = null;
+    this.memberOf = null;
     if (this.pendingJoin) {
       clearTimeout(this.pendingJoin.watchdog);
       this.pendingJoin.reject(new Error('Socket disconnected before join completed'));
       this.pendingJoin = null;
     }
     this.rejectPendingJoinAttempts(new Error('Socket disconnected before join completed'));
+    this.notifyJoinSettled();
     this.channelId = null;
     this.seq = 0;
     this.rejectPendingSends(new Error('Socket disconnected before relay acknowledgement'));
