@@ -142,6 +142,7 @@ sender is refused only where it was refused before.
 | Relay restart | New epoch on the first join. The receiver adopts it and processes the new numbers from 1. |
 | Retention overflow or expiry | Today's behavior: the look-ahead of up to 4 numbers with `message_gap`, else two failed opens and a teardown. |
 | Receiver storage failure | No confirmation for that frame, fail-closed teardown as before. |
+| A message that never arrives on a connection that stays up | Not recovered until the next join. The relay lists unconfirmed entries only in a join answer, and nothing on a live connection asks for one. A working connection delivers late and loses nothing, so this needs a transport that drops a frame and keeps the connection. |
 
 ## Rejoin retry
 
