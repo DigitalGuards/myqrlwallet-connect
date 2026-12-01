@@ -66,7 +66,7 @@ npm run build
 # Output in dist/
 ```
 
-The explorer's `ExplorerFrontend` has a `prebuild` script that clones this repo, runs the build with `--base=/dapp-example/`, and copies `dist/` into its `public/dapp-example/` so the SPA is served at `https://shorscan.com/dapp-example`. See [`scripts/README.md`](https://github.com/DigitalGuards/zondscan/tree/dev/ExplorerFrontend/scripts) in that repo for details.
+The explorer's `ExplorerFrontend` has a `prebuild` script that clones this repo, runs the build with `--base=/dapp-example/`, and copies `dist/` into its `public/dapp-example/` so the SPA is served at `https://shorscan.com/dapp-example`. See [`scripts/README.md`](https://github.com/DigitalGuards/shorscan/tree/dev/ExplorerFrontend/scripts) in that repo for details.
 
 ## Testing with the mobile app
 
