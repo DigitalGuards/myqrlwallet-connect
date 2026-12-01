@@ -1334,9 +1334,15 @@ for (const { name, run, options } of scenarios) {
     failed++;
     console.log(`FAIL ${name}\n     ${String(err.message).split('\n').slice(0, 6).join('\n     ')}${process.env.HARNESS_DEBUG ? `\n${err.stack}` : ''}`);
   } finally {
+    // End every dApp instance: its rejoin retry, reconnect probe, unresponsive
+    // timer and resume listeners must not fire into the next scenario's relay.
     for (const dapp of createdDapps.splice(0)) {
-      const socket = dapp.connectionManager.socketClient.socket;
-      if (socket) socket.disconnect();
+      const manager = dapp.connectionManager;
+      manager.clearRejoinRetry();
+      manager.clearReconnectProbe();
+      manager.clearUnresponsiveTimer();
+      dapp.teardownResumeListeners();
+      manager.socketClient.disconnect();
     }
   }
 }

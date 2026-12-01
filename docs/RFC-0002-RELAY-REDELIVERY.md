@@ -58,6 +58,16 @@ The library implements them in `SocketClient` (join payload, acknowledgement,
   join, and nothing of it is handled or confirmed. Frames from a list are old by
   definition and carry no presence effect (the wallet is not known to be here
   because of them).
+- **C3c.** A join answer has four outcomes for the receiver: applied (state applied,
+  list queued), legacy (no `redelivery`: state none, the list handled as before),
+  not applied (a retirement is running, or the socket, channel or session does not
+  match, or applying failed) and invalid (C3a). A not-applied answer applies no
+  state and hands its list to nobody, because applying the state while skipping the
+  list would let later live numbers move `last` past unprocessed entries. Numbered
+  live frames stay dropped (C3b) until a regular join applies its answer, so a
+  retirement that ends without ending the session is followed by a regular join at
+  once. A socket counts as joined for a send only after the relay acknowledged the
+  join on the current transport, never because a channel id is set.
 - **C3b.** While no join answer has been applied on the current transport (it
   arrived after the join timed out, or its list was dropped), numbered `message`
   events are dropped before the queue, unmarked and unconfirmed. The relay keeps
@@ -75,6 +85,10 @@ The library implements them in `SocketClient` (join payload, acknowledgement,
   and durable number), so a copy of that frame that the relay lists again, because
   the confirmation could not be sent, is filtered and cannot add to the failure
   count.
+  Amendment: an envelope with a valid stamp of the current epoch whose body is not
+  a string or an object consumes its number in queue order (marked, wire value at
+  once, confirmed, never opened, no failure count), so it is not listed at every
+  later join. Unnumbered malformed envelopes are still dropped.
 - **C7.** One snapshot. The open, the move of `last` and the storage write run as
   one task on the persistence queue. No stored record holds an advanced receive
   counter without the matching `last`, or the reverse. The send number is still
@@ -135,8 +149,10 @@ The relay keeps a dead socket's role until its keepalive gives up (production: 4
 interval plus 20 s timeout), and refuses a same-role join meanwhile with "A dapp
 participant is already connected". Since 5.5.0 the library retries the rejoin of a
 paired session that met this refusal after 2, 4, 8, 16 and 30 seconds (cumulative
-2, 6, 14, 30 and 60 seconds). When the schedule is used up the outcome is the old
-one: disconnected with reason `wallet_away`, session kept. A fresh pairing keeps
+2, 6, 14, 30 and 60 seconds). When the schedule is used up each path ends as in 5.4.0: the automatic rejoin
+after a socket reconnect stays reconnecting with no event, and an explicit join
+ends disconnected with reason `wallet_away`, session kept. The count is never reset
+by the end of a schedule, only by a successful join or a cancel. A fresh pairing keeps
 its rotation to a new channel and has no retry. `disconnect()` and
 `newConnection()` cancel a waiting retry.
 

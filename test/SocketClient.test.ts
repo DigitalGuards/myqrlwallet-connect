@@ -763,7 +763,7 @@ describe('SocketClient', () => {
       );
     }
 
-    function hooks(onJoinAck = vi.fn(() => true)) {
+    function hooks(onJoinAck = vi.fn((): 'applied' | 'legacy' | 'not-applied' | 'invalid' => 'applied')) {
       const claim = vi.fn(() => ({ epoch: EPOCH, last: 4 }));
       client.setDeliveryHooks({ claim, onJoinAck });
       return { claim, onJoinAck };
@@ -793,9 +793,9 @@ describe('SocketClient', () => {
       joinWith({ success: true, bufferedMessages: listed, redelivery: { v: 1, epoch: EPOCH, through: 6 } });
       const order: string[] = [];
       const { onJoinAck } = hooks(
-        vi.fn(() => {
+        vi.fn((): 'applied' => {
           order.push('hook');
-          return true;
+          return 'applied';
         })
       );
 
@@ -816,7 +816,7 @@ describe('SocketClient', () => {
       mockSocket.connected = true;
       const listed = [{ id: 'chan', clientType: 'wallet', message: 'x' }];
       joinWith({ success: true, bufferedMessages: listed });
-      const { onJoinAck } = hooks(vi.fn(() => false));
+      const { onJoinAck } = hooks(vi.fn((): 'legacy' => 'legacy'));
 
       const result = await client.joinChannel('chan');
 
@@ -930,11 +930,106 @@ describe('SocketClient', () => {
       expect(client.confirmDelivery('chan', EPOCH, 1)).toBe(false);
     });
 
+    it('resolves a not-applied join with an empty list, keeps numbered frames dropped and confirms nothing', async () => {
+      client.connect();
+      const received: unknown[] = [];
+      client.on('message', (data) => received.push(data));
+      const handler = mockSocket.on.mock.calls.find((c) => c[0] === 'message')?.[1];
+      assert(handler);
+      mockSocket.connected = true;
+      const listed = [{ id: 'chan', clientType: 'wallet', message: 'x' }];
+      joinWith({
+        success: true,
+        bufferedMessages: listed,
+        redelivery: { v: 1, epoch: EPOCH, through: 0 },
+      });
+      hooks(vi.fn((): 'not-applied' => 'not-applied'));
+
+      const result = await client.joinChannel('chan');
+      handler({ id: 'chan', deliveryEpoch: EPOCH, deliveryNumber: 1, message: 'live' });
+
+      expect(result.bufferedMessages).toEqual([]);
+      expect(result.redelivery).toBeUndefined();
+      expect(client.isMember('chan')).toBe(true);
+      expect(client.isJoinApplied('chan')).toBe(false);
+      expect(received).toEqual([]);
+      expect(client.confirmDelivery('chan', EPOCH, 1)).toBe(false);
+    });
+
+    it('treats a hook that throws as not applied', async () => {
+      client.connect();
+      mockSocket.connected = true;
+      joinWith({ success: true, redelivery: { v: 1, epoch: EPOCH, through: 0 } });
+      hooks(
+        vi.fn((): 'applied' => {
+          throw new Error('hook bug');
+        })
+      );
+
+      const result = await client.joinChannel('chan');
+
+      expect(result.bufferedMessages).toEqual([]);
+      expect(client.isJoinApplied('chan')).toBe(false);
+    });
+
+    it('hands the list of an answer without redelivery to the caller and lets live frames flow', async () => {
+      client.connect();
+      const received: unknown[] = [];
+      client.on('message', (data) => received.push(data));
+      const handler = mockSocket.on.mock.calls.find((c) => c[0] === 'message')?.[1];
+      assert(handler);
+      mockSocket.connected = true;
+      const listed = [{ id: 'chan', clientType: 'wallet', message: 'buffered' }];
+      joinWith({ success: true, bufferedMessages: listed });
+      hooks(vi.fn((): 'legacy' => 'legacy'));
+
+      const result = await client.joinChannel('chan');
+      handler({ id: 'chan', clientType: 'wallet', message: 'live' });
+
+      expect(result.bufferedMessages).toEqual(listed);
+      expect(client.isJoinApplied('chan')).toBe(true);
+      expect(received).toEqual([{ id: 'chan', clientType: 'wallet', message: 'live' }]);
+    });
+
+    it('reports membership only after the relay acknowledged the join and drops it with the transport', async () => {
+      client.connect();
+      mockSocket.connected = true;
+      let answer: ((response: unknown) => void) | undefined;
+      mockSocket.emit.mockImplementation(
+        (event: string, _payload: unknown, callback?: (response: unknown) => void) => {
+          if (event === 'join_channel') answer = callback;
+        }
+      );
+
+      const joined = client.joinChannel('chan');
+      // The channel id is set, the relay has not answered.
+      expect(client.getChannelId()).toBe('chan');
+      expect(client.isMember('chan')).toBe(false);
+      expect(client.isJoinInFlight()).toBe(true);
+      let settled = false;
+      void client.whenJoinSettled().then(() => {
+        settled = true;
+      });
+      await Promise.resolve();
+      expect(settled).toBe(false);
+
+      answer?.({ success: true });
+      await joined;
+      await Promise.resolve();
+
+      expect(client.isMember('chan')).toBe(true);
+      expect(client.isJoinInFlight()).toBe(false);
+      expect(settled).toBe(true);
+      const disconnected = mockSocket.on.mock.calls.find((c) => c[0] === 'disconnect')?.[1];
+      disconnected?.('transport close');
+      expect(client.isMember('chan')).toBe(false);
+    });
+
     it('does not confirm after a join that carried no redelivery', async () => {
       client.connect();
       mockSocket.connected = true;
       joinWith({ success: true });
-      hooks(vi.fn(() => false));
+      hooks(vi.fn((): 'legacy' => 'legacy'));
       await client.joinChannel('chan');
 
       expect(client.confirmDelivery('chan', EPOCH, 1)).toBe(false);
