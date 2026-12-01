@@ -1130,6 +1130,34 @@ describe('ConnectionManager desync teardown', () => {
       expect(cm.isPaired()).toBe(true);
     });
 
+    it('touches nothing when the session ended while a request waited for a join in flight', async () => {
+      const { cm, socket } = await pairedManager();
+      let wake: () => void = () => undefined;
+      socket.isJoinApplied.mockReturnValue(false);
+      socket.isJoinInFlight.mockReturnValue(true);
+      socket.whenJoinSettled.mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            wake = resolve;
+          })
+      );
+      const waiting = cm.ensureChannelJoined();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      await cm.disconnect();
+      expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+      const statuses: ConnectionStatus[] = [];
+      cm.on('status_changed', (status) => statuses.push(status));
+      const joinsBefore = socket.joinChannel.mock.calls.length;
+      socket.isJoinInFlight.mockReturnValue(false);
+      wake();
+
+      await expect(waiting).resolves.toBe(false);
+      expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+      expect(statuses).toEqual([]);
+      expect(socket.joinChannel.mock.calls.length).toBe(joinsBefore);
+    });
+
     it('sends no encrypted message from a socket whose join the relay has not acknowledged', async () => {
       const { cm, socket, kex } = await pairedManager();
       const terminated = vi.fn();
@@ -3396,6 +3424,33 @@ describe('ConnectionManager rejoin retry after a participant conflict', () => {
     expect(cm.getDisconnectReason()).toBe('wallet_away');
     await vi.advanceTimersByTimeAsync(300000);
     expect(joinCalls(socket)).toBe(base + JOIN_AT_MS.length + 1);
+    expect(cm.isPaired()).toBe(true);
+  });
+
+  it('ends a refused explicit join as wallet_away after an automatic chain was used up', async () => {
+    const { cm, socket } = await pairedManager();
+    socket.joinChannel.mockImplementation(() => Promise.reject(new Error(CONFLICT)));
+    vi.useFakeTimers();
+    const statuses: ConnectionStatus[] = [];
+    cm.on('status_changed', (status) => statuses.push(status));
+
+    // An automatic chain is used up: reconnecting, no event.
+    socket.emit('error', new Error(CONFLICT));
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(cm.getStatus()).toBe(ConnectionStatus.RECONNECTING);
+    expect(statuses).not.toContain(ConnectionStatus.DISCONNECTED);
+    const joins = joinCalls(socket);
+
+    // Then a request's join is refused: it ends as in 5.4.0, once, with no schedule.
+    socket.channelId = null;
+    await expect(cm.ensureChannelJoined()).resolves.toBe(false);
+
+    expect(cm.getStatus()).toBe(ConnectionStatus.DISCONNECTED);
+    expect(cm.getDisconnectReason()).toBe('wallet_away');
+    expect(statuses.filter((status) => status === ConnectionStatus.DISCONNECTED)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(300000);
+    expect(joinCalls(socket)).toBe(joins + 1);
+    expect(vi.getTimerCount()).toBe(0);
     expect(cm.isPaired()).toBe(true);
   });
 

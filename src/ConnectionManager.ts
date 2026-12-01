@@ -1052,7 +1052,7 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
         return false;
       // Used up: the old outcome of the path. An automatic rejoin stays as it was
       // in 5.4.0 (reconnecting, no event). An explicit join ends as wallet_away.
-      if (this.isDappParticipantConflictError(err) && this.rejoinRetryOrigin === 'auto') {
+      if (this.isDappParticipantConflictError(err) && origin === 'auto') {
         return false;
       }
       this.setStatus(ConnectionStatus.DISCONNECTED, 'wallet_away');
@@ -1193,15 +1193,27 @@ export class ConnectionManager extends EventEmitter<ConnectionManagerEvents> {
   async ensureChannelJoined(): Promise<boolean> {
     if (this.keyExchange?.areKeysExchanged()) {
       const socketClient = this.socketClient;
+      const keyExchange = this.keyExchange;
+      const channelId = this.channelId;
+      const epoch = this.lifecycleEpoch;
       // Joined means the relay acknowledged the join on this transport and its
       // answer was applied. A set channel id is not enough: it is set before the
       // relay answers, and a send in that window would leave an unjoined socket.
-      if (socketClient.isJoinApplied(this.channelId)) return true;
+      if (socketClient.isJoinApplied(channelId)) return true;
       if (socketClient.isJoinInFlight()) {
         await socketClient.whenJoinSettled();
-        if (this.socketClient === socketClient && socketClient.isJoinApplied(this.channelId)) {
-          return true;
+        // A disconnect or a session end may have completed during the wait. Then
+        // this call belongs to a session that is gone and touches nothing.
+        if (
+          this.lifecycleEpoch !== epoch ||
+          this.socketClient !== socketClient ||
+          this.keyExchange !== keyExchange ||
+          this.channelId !== channelId ||
+          !keyExchange.areKeysExchanged()
+        ) {
+          return false;
         }
+        if (socketClient.isJoinApplied(channelId)) return true;
       }
       this.setStatus(ConnectionStatus.RECONNECTING);
       this.walletPresent = false;

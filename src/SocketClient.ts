@@ -818,6 +818,7 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
       this.pendingJoin = null;
     }
     this.rejectPendingJoinAttempts(new Error('Channel closed before join completed'));
+    this.notifyJoinSettled();
     if (!this.socket?.connected || !channelId) return Promise.resolve(false);
     return this.flushEmit('close_channel', { channelId });
   }
@@ -853,6 +854,7 @@ export class SocketClient extends EventEmitter<SocketClientEvents> {
       this.pendingJoin = null;
     }
     this.rejectPendingJoinAttempts(new Error('Socket disconnected before join completed'));
+    this.notifyJoinSettled();
     this.channelId = null;
     this.seq = 0;
     this.rejectPendingSends(new Error('Socket disconnected before relay acknowledgement'));

@@ -1025,6 +1025,30 @@ describe('SocketClient', () => {
       expect(client.isMember('chan')).toBe(false);
     });
 
+    it.each([
+      ['disconnect()', (c: SocketClient) => { c.disconnect(); }],
+      ['closeChannel()', (c: SocketClient) => { void c.closeChannel(); }],
+      ['leaveChannel()', (c: SocketClient) => { c.leaveChannel(); }],
+    ])('wakes a waiter when %s ends a join that only waited for the connection', async (_name, end) => {
+      client.connect();
+      mockSocket.connected = false;
+      const joined = client.joinChannel('chan').catch((err: unknown) => err);
+      expect(client.isJoinInFlight()).toBe(true);
+      let woke = false;
+      void client.whenJoinSettled().then(() => {
+        woke = true;
+      });
+      await Promise.resolve();
+      expect(woke).toBe(false);
+
+      end(client);
+      await joined;
+      await Promise.resolve();
+
+      expect(woke).toBe(true);
+      expect(client.isJoinInFlight()).toBe(false);
+    });
+
     it('does not confirm after a join that carried no redelivery', async () => {
       client.connect();
       mockSocket.connected = true;
