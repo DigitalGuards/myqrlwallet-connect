@@ -116,6 +116,7 @@ const qrl = new QRLConnect({
   autoReconnect: true, // reconnect on page load (default: true)
   walletRedirectOnRequest: true, // mobile: deep-link the wallet app awake
   // for approval requests (default: true)
+  theme: 'light', // optional UI theme ('dark' | 'light' | 'system') for @qrlwallet/connect-ui
   debug: false, // console logging
 });
 ```
@@ -146,6 +147,8 @@ The main class. Creates a connection manager and EIP-1193 provider.
 | `newConnection()`             | Reset current pairing and generate a new channel/URI                |
 | `disconnect()`                | End the session                                                     |
 | `getChannelId()`              | Get the current relay channel ID (useful for debugging)             |
+| `getTheme()`                  | Get the configured UI theme (`'dark'`, `'light'`, `'system'`, or `undefined`) |
+| `setTheme(theme)`             | Update or clear the UI theme preference                             |
 
 ### Events
 

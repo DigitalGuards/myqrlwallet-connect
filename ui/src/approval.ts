@@ -17,7 +17,9 @@
 
 import type { ApprovalRequests } from './approvalRequests.js';
 import { approvalHintText, isApprovalIcon, type ApprovalWallet } from './approvalWallet.js';
+import { isQrlUiTheme, QRL_UI_THEMES, type QrlUiTheme } from './theme.js';
 
+export { isQrlUiTheme, QRL_UI_THEMES, type QrlUiTheme };
 export {
   approvalHintText,
   approvalWalletFor,
@@ -40,16 +42,41 @@ const ICON_WALLET =
   '</svg>';
 
 // Theme properties are the pairing modal's, so a dApp themes both at once.
+const HINT_LIGHT_DEFAULTS = `
+  --_qrl-default-accent: hsl(206 90% 38%);
+  --_qrl-default-bg: #ffffff;
+  --_qrl-default-fg: hsl(216 58% 9%);
+  --_qrl-default-muted: hsl(214 19% 40%);
+  --_qrl-default-border: hsl(214 27% 89%);
+  --_qrl-default-surface: var(--_qrl-bg);
+  --_qrl-default-shadow: 0 1px 2px rgb(10 21 38 / 5%), 0 14px 32px -12px rgb(10 21 38 / 18%);
+`;
+
 const hintStyles = `
 :host {
-  --_qrl-accent: var(--qrl-modal-accent, hsl(199 78% 55%));
-  --_qrl-fg: var(--qrl-modal-fg, hsl(210 30% 96%));
-  --_qrl-muted: var(--qrl-modal-muted, hsl(215 15% 66%));
+  --_qrl-default-accent: hsl(199 78% 55%);
+  --_qrl-default-bg: hsl(222 38% 9%);
+  --_qrl-default-fg: hsl(210 30% 96%);
+  --_qrl-default-muted: hsl(215 15% 66%);
+  --_qrl-default-border: color-mix(in srgb, var(--_qrl-accent) 40%, transparent);
+  --_qrl-default-surface: color-mix(in srgb, var(--_qrl-accent) 8%, transparent);
+  --_qrl-default-shadow: none;
+
+  --_qrl-accent: var(--qrl-modal-accent, var(--_qrl-default-accent));
+  --_qrl-bg: var(--qrl-modal-bg, var(--_qrl-default-bg));
+  --_qrl-fg: var(--qrl-modal-fg, var(--_qrl-default-fg));
+  --_qrl-muted: var(--qrl-modal-muted, var(--_qrl-default-muted));
+  --_qrl-border: var(--qrl-modal-border, var(--_qrl-default-border));
+  --_qrl-shadow: var(--qrl-modal-shadow, var(--_qrl-default-shadow));
   --_qrl-radius: var(--qrl-modal-radius, 12px);
   --_qrl-font: var(--qrl-modal-font, 'Instrument Sans Variable', ui-sans-serif, system-ui, sans-serif);
   display: block;
   font-family: var(--_qrl-font);
   line-height: 1.45;
+}
+:host([theme="light"]) {${HINT_LIGHT_DEFAULTS}}
+@media (prefers-color-scheme: light) {
+  :host([theme="system"]) {${HINT_LIGHT_DEFAULTS}}
 }
 :host(:not([shown])) {
   display: none;
@@ -63,8 +90,9 @@ const hintStyles = `
   gap: 12px;
   padding: 12px 14px;
   color: var(--_qrl-fg);
-  background: color-mix(in srgb, var(--_qrl-accent) 8%, transparent);
-  border: 1px solid color-mix(in srgb, var(--_qrl-accent) 40%, transparent);
+  background: var(--_qrl-default-surface);
+  border: 1px solid var(--_qrl-border);
+  box-shadow: var(--_qrl-shadow);
   border-radius: var(--_qrl-radius);
   text-align: left;
 }
@@ -130,7 +158,7 @@ function parseDelay(value: string | null): number {
  */
 export class QrlApprovalHint extends HTMLElement {
   static get observedAttributes(): string[] {
-    return ['pending', 'wallet-name', 'wallet-icon', 'kind', 'delay-ms'];
+    return ['pending', 'wallet-name', 'wallet-icon', 'kind', 'delay-ms', 'theme'];
   }
 
   private readonly markEl: HTMLSpanElement;
@@ -192,11 +220,29 @@ export class QrlApprovalHint extends HTMLElement {
     this.toggleAttribute('pending', pending);
   }
 
+  /** Color theme ('dark', 'light', or 'system'), or null when unset. */
+  get theme(): QrlUiTheme | null {
+    const raw = this.getAttribute('theme');
+    return isQrlUiTheme(raw) ? raw : null;
+  }
+
+  set theme(value: QrlUiTheme | null) {
+    if (value === null) {
+      this.removeAttribute('theme');
+      return;
+    }
+    if (!isQrlUiTheme(value)) {
+      throw new RangeError("QrlApprovalHint theme must be 'dark', 'light', 'system', or null");
+    }
+    this.setAttribute('theme', value);
+  }
+
   connectedCallback(): void {
     // Values a framework set before the element was defined sit on the
     // instance and hide the accessors. Hand them to the accessors.
     this.upgradeProperty('wallet');
     this.upgradeProperty('pending');
+    this.upgradeProperty('theme');
     this.schedule();
   }
 
@@ -207,6 +253,7 @@ export class QrlApprovalHint extends HTMLElement {
   }
 
   attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void {
+    if (name === 'theme') return;
     if (name === 'pending') {
       // Setting `pending` again while it is set is the same open request.
       if (oldValue !== null && newValue !== null) return;
@@ -219,7 +266,7 @@ export class QrlApprovalHint extends HTMLElement {
     }
   }
 
-  private upgradeProperty(name: 'wallet' | 'pending'): void {
+  private upgradeProperty(name: 'wallet' | 'pending' | 'theme'): void {
     if (!Object.prototype.hasOwnProperty.call(this, name)) return;
     const value: unknown = Reflect.get(this, name);
     Reflect.deleteProperty(this, name);

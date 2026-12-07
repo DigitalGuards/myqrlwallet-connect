@@ -22,6 +22,7 @@ import {
   ICON_REFRESH,
   modalStyles,
 } from './styles.js';
+import { isQrlUiTheme, type QrlUiTheme } from './theme.js';
 
 export const QRL_PAIRING_MODAL_TAG = 'qrl-pairing-modal';
 
@@ -40,7 +41,7 @@ function makeIcon(svg: string): HTMLSpanElement {
 
 export class QrlPairingModal extends HTMLElement {
   static get observedAttributes(): string[] {
-    return ['uri', 'status', 'wallet-name', 'wallet-url', 'web-wallet-url'];
+    return ['uri', 'status', 'wallet-name', 'wallet-url', 'web-wallet-url', 'theme'];
   }
 
   private readonly shadow: ShadowRoot;
@@ -195,6 +196,23 @@ export class QrlPairingModal extends HTMLElement {
     else this.setAttribute('uri', value);
   }
 
+  /** Color theme ('dark', 'light', or 'system'), or null when unset. */
+  get theme(): QrlUiTheme | null {
+    const raw = this.getAttribute('theme');
+    return isQrlUiTheme(raw) ? raw : null;
+  }
+
+  set theme(value: QrlUiTheme | null) {
+    if (value === null) {
+      this.removeAttribute('theme');
+      return;
+    }
+    if (!isQrlUiTheme(value)) {
+      throw new RangeError("QrlPairingModal theme must be 'dark', 'light', 'system', or null");
+    }
+    this.setAttribute('theme', value);
+  }
+
   attributeChangedCallback(name: string, _oldValue: string | null, _newValue: string | null): void {
     switch (name) {
       case 'uri':
@@ -217,12 +235,21 @@ export class QrlPairingModal extends HTMLElement {
   }
 
   connectedCallback(): void {
+    this.upgradeProperty('uri');
+    this.upgradeProperty('theme');
     const active = document.activeElement;
     this.restoreFocus = active instanceof HTMLElement ? active : null;
     // Move focus into the dialog once it is in the tree.
     queueMicrotask(() => {
       if (this.isConnected) this.card.focus();
     });
+  }
+
+  private upgradeProperty(name: 'uri' | 'theme'): void {
+    if (!Object.prototype.hasOwnProperty.call(this, name)) return;
+    const value: unknown = Reflect.get(this, name);
+    Reflect.deleteProperty(this, name);
+    Reflect.set(this, name, value);
   }
 
   disconnectedCallback(): void {

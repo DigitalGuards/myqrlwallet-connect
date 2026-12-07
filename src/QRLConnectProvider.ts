@@ -26,7 +26,9 @@ import {
   type PendingRequest,
   type ProviderEvents,
   type QRLConnectOptions,
+  type QrlConnectTheme,
   ConnectionStatus,
+  isQrlConnectTheme,
   SESSION_NOT_RESTORABLE_MESSAGE,
   SessionNotRestorableError,
   ResponseLostError,
@@ -290,11 +292,16 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   private disconnectInFlight: Promise<void> | null = null;
   private restrictedRequestActive = false;
   private restrictedRequestQueue: QueuedRestrictedRequest[] = [];
+  private theme: QrlConnectTheme | undefined;
   readonly isQRLConnect = true;
 
   constructor(options: QRLConnectOptions) {
     super();
+    if (options.theme !== undefined && !isQrlConnectTheme(options.theme)) {
+      throw new RangeError("QRLConnect theme must be 'dark', 'light', or 'system'");
+    }
     this.options = options;
+    this.theme = options.theme;
     this.inflightKey = `${options.storageKey ?? `${STORAGE_KEY_PREFIX}:session`}:inflight`;
     for (const rec of this.readInflight()) {
       this.orphanedRequests.set(rec.id, {
@@ -1107,6 +1114,19 @@ export class QRLConnectProvider extends EventEmitter<ProviderEvents> {
   /** True while the wallet is actually present in the relay channel. */
   isWalletPresent(): boolean {
     return this.connectionManager.isWalletPresent();
+  }
+
+  /** Preferred UI theme ('dark', 'light', or 'system'), or undefined when unset. */
+  getTheme(): QrlConnectTheme | undefined {
+    return this.theme;
+  }
+
+  /** Update or clear the preferred UI theme ('dark', 'light', or 'system'). */
+  setTheme(theme: QrlConnectTheme | undefined): void {
+    if (theme !== undefined && !isQrlConnectTheme(theme)) {
+      throw new RangeError("QRLConnect theme must be 'dark', 'light', or 'system'");
+    }
+    this.theme = theme;
   }
 
   /**

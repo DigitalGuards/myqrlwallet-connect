@@ -11,6 +11,8 @@
 //
 // Pure data. No DOM, no framework, no protocol surface.
 
+export { isQrlUiTheme, QRL_UI_THEMES, type QrlUiTheme } from './theme.js';
+
 /** rdns announced by the MyQRLWallet browser extension. */
 export const MYQRLWALLET_EXTENSION_RDNS = 'com.qrlwallet.extension';
 
