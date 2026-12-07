@@ -1,9 +1,16 @@
 import { describe, it, expect, assert, vi, beforeEach, afterEach } from 'vitest';
 import EventEmitter from 'eventemitter3';
-import { ConnectionStatus, ResponseLostError } from '../src/types.js';
+import {
+  ConnectionStatus,
+  isQrlConnectTheme,
+  QRL_CONNECT_THEMES,
+  ResponseLostError,
+  type QrlConnectTheme,
+} from '../src/types.js';
 import { isCurrentQrlAddress, REQUEST_TIMEOUT_MS } from '../src/config.js';
 import type { ConnectionManager } from '../src/ConnectionManager.js';
 import { at } from './helpers.js';
+import { malformed } from './helpers/malformed.js';
 
 const ADDRESS_A = `Q${'a'.repeat(128)}`;
 const ADDRESS_B = `Q${'b'.repeat(128)}`;
@@ -1702,6 +1709,41 @@ describe('QRLConnectProvider', () => {
   describe('getChannelId', () => {
     it('should delegate to ConnectionManager', () => {
       expect(provider.getChannelId()).toBe('mock-channel');
+    });
+  });
+
+  describe('theme preference', () => {
+    it('defaults to undefined and accepts dark, light, and system', () => {
+      expect(QRL_CONNECT_THEMES).toEqual(['dark', 'light', 'system']);
+      expect(isQrlConnectTheme('light')).toBe(true);
+      expect(isQrlConnectTheme('neon')).toBe(false);
+      expect(provider.getTheme()).toBeUndefined();
+
+      for (const theme of QRL_CONNECT_THEMES) {
+        const themed = new QRLConnectProvider({ ...defaultOptions, theme });
+        expect(themed.getTheme()).toBe(theme);
+      }
+    });
+
+    it('updates and clears the theme via setTheme', () => {
+      provider.setTheme('light');
+      expect(provider.getTheme()).toBe('light');
+      provider.setTheme('system');
+      expect(provider.getTheme()).toBe('system');
+      provider.setTheme(undefined);
+      expect(provider.getTheme()).toBeUndefined();
+    });
+
+    it('rejects unsupported theme values in options and setTheme', () => {
+      expect(
+        () =>
+          new QRLConnectProvider(
+            malformed<QRLConnectOptions>({ ...defaultOptions, theme: 'solarized' })
+          )
+      ).toThrow(RangeError);
+      expect(() => {
+        provider.setTheme(malformed<QrlConnectTheme>('solarized'));
+      }).toThrow(RangeError);
     });
   });
 });

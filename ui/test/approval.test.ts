@@ -309,4 +309,26 @@ describe('<qrl-approval-hint>', () => {
     expect(hint?.getAttribute('role')).toBe('status');
     expect(hint?.getAttribute('aria-live')).toBe('polite');
   });
+
+  it('supports dark, light, and system themes via attribute and property', () => {
+    const el = mount({
+      'wallet-name': 'MyQRLWallet',
+      theme: 'light',
+      'delay-ms': '0',
+      pending: '',
+    });
+    vi.advanceTimersByTime(0);
+    expect(el.theme).toBe('light');
+    const css = el.shadowRoot?.querySelector('style')?.textContent ?? '';
+    expect(css).toContain(':host([theme="light"])');
+    expect(css).toContain(':host([theme="system"])');
+    expect(css).toContain('--_qrl-default-bg: #ffffff;');
+
+    el.theme = 'system';
+    expect(el.getAttribute('theme')).toBe('system');
+    el.theme = null;
+    expect(el.hasAttribute('theme')).toBe(false);
+    expect(el.theme).toBeNull();
+    expect(() => Reflect.set(el, 'theme', 'invalid')).toThrow(RangeError);
+  });
 });

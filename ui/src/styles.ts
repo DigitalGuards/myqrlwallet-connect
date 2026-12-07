@@ -1,21 +1,51 @@
-// Public theme properties inherit from the host page. Internal fallbacks keep
-// the shared QRL Blue palette (deep navy, sky-blue accent, ice-blue links)
-// usable in any dApp.
+// Public theme properties inherit from the host page. Built-in presets cover
+// dark (the default), light (theme="light"), and system (theme="system"),
+// while explicit --qrl-modal-* properties always win in every preset.
+
+const MODAL_LIGHT_DEFAULTS = `
+  --_qrl-default-accent: hsl(206 90% 38%);
+  --_qrl-default-bg: #ffffff;
+  --_qrl-default-fg: hsl(216 58% 9%);
+  --_qrl-default-muted: hsl(214 19% 40%);
+  --_qrl-default-link: hsl(203 92% 31%);
+  --_qrl-default-border: hsl(214 27% 89%);
+  --_qrl-default-backdrop: rgb(10 21 38 / 38%);
+  --_qrl-default-shadow: 0 1px 2px rgb(10 21 38 / 5%), 0 24px 48px -16px rgb(10 21 38 / 20%);
+  --_qrl-default-icon-border: transparent;
+  --_qrl-default-scheme: light;
+`;
 
 export const modalStyles = `
 :host {
-  --_qrl-accent: var(--qrl-modal-accent, hsl(199 78% 55%));
-  --_qrl-bg: var(--qrl-modal-bg, hsl(222 38% 9%));
-  --_qrl-fg: var(--qrl-modal-fg, hsl(210 30% 96%));
-  --_qrl-muted: var(--qrl-modal-muted, hsl(215 15% 66%));
-  --_qrl-link: var(--qrl-modal-link, hsl(196 60% 78%));
-  --_qrl-border: var(--qrl-modal-border, hsl(220 30% 17%));
+  --_qrl-default-accent: hsl(199 78% 55%);
+  --_qrl-default-bg: hsl(222 38% 9%);
+  --_qrl-default-fg: hsl(210 30% 96%);
+  --_qrl-default-muted: hsl(215 15% 66%);
+  --_qrl-default-link: hsl(196 60% 78%);
+  --_qrl-default-border: hsl(220 30% 17%);
+  --_qrl-default-backdrop: rgb(0 0 0 / 70%);
+  --_qrl-default-shadow: 0 24px 64px -16px rgb(0 0 0 / 65%);
+  --_qrl-default-icon-border: color-mix(in srgb, var(--_qrl-accent) 20%, transparent);
+  --_qrl-default-scheme: dark;
+
+  --_qrl-accent: var(--qrl-modal-accent, var(--_qrl-default-accent));
+  --_qrl-bg: var(--qrl-modal-bg, var(--_qrl-default-bg));
+  --_qrl-fg: var(--qrl-modal-fg, var(--_qrl-default-fg));
+  --_qrl-muted: var(--qrl-modal-muted, var(--_qrl-default-muted));
+  --_qrl-link: var(--qrl-modal-link, var(--_qrl-default-link));
+  --_qrl-border: var(--qrl-modal-border, var(--_qrl-default-border));
+  --_qrl-backdrop: var(--qrl-modal-backdrop, var(--_qrl-default-backdrop));
+  --_qrl-shadow: var(--qrl-modal-shadow, var(--_qrl-default-shadow));
   --_qrl-radius: var(--qrl-modal-radius, 12px);
   --_qrl-font: var(--qrl-modal-font, 'Instrument Sans Variable', ui-sans-serif, system-ui, sans-serif);
   --_qrl-heading-font: var(--qrl-modal-heading-font, 'Sora Variable', var(--_qrl-font));
   font-family: var(--_qrl-font);
   line-height: 1.5;
-  color-scheme: dark;
+  color-scheme: var(--qrl-modal-color-scheme, var(--_qrl-default-scheme));
+}
+:host([theme="light"]) {${MODAL_LIGHT_DEFAULTS}}
+@media (prefers-color-scheme: light) {
+  :host([theme="system"]) {${MODAL_LIGHT_DEFAULTS}}
 }
 *, *::before, *::after {
   box-sizing: border-box;
@@ -27,7 +57,7 @@ export const modalStyles = `
   display: grid;
   place-items: center;
   padding: 16px;
-  background: var(--qrl-modal-backdrop, rgb(0 0 0 / 70%));
+  background: var(--_qrl-backdrop);
   backdrop-filter: blur(4px);
 }
 .card {
@@ -41,7 +71,7 @@ export const modalStyles = `
   color: var(--_qrl-fg);
   border: 1px solid var(--_qrl-border);
   border-radius: var(--_qrl-radius);
-  box-shadow: 0 24px 64px -16px rgb(0 0 0 / 65%);
+  box-shadow: var(--_qrl-shadow);
   text-align: left;
   outline: none;
 }
@@ -63,7 +93,7 @@ export const modalStyles = `
   height: 40px;
   color: var(--_qrl-accent);
   background: color-mix(in srgb, var(--_qrl-accent) 10%, transparent);
-  border: 1px solid color-mix(in srgb, var(--_qrl-accent) 20%, transparent);
+  border: 1px solid var(--_qrl-default-icon-border);
   border-radius: 8px;
 }
 .brand-icon .icon {

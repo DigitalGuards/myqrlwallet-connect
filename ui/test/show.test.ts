@@ -3,6 +3,8 @@ import type { QRLConnectProvider } from '@qrlwallet/connect';
 import { showPairingModal, type PairingProvider } from '../src/show.js';
 import { QRL_PAIRING_MODAL_TAG } from '../src/element.js';
 
+import type { QrlUiTheme } from '../src/theme.js';
+
 interface PairingEvents {
   connect: { chainId: string };
   statusChanged: string;
@@ -11,6 +13,7 @@ interface PairingEvents {
 class FakeProvider implements PairingProvider {
   uri = 'qrlconnect://pair?cid=first';
   mobile = false;
+  theme: QrlUiTheme | undefined = undefined;
   activeUris = new Set<string>();
   private readonly listeners: {
     [Event in keyof PairingEvents]: Set<(value: PairingEvents[Event]) => void>;
@@ -39,6 +42,10 @@ class FakeProvider implements PairingProvider {
 
   isMobile(): boolean {
     return this.mobile;
+  }
+
+  getTheme(): QrlUiTheme | undefined {
+    return this.theme;
   }
 
   on<Event extends keyof PairingEvents>(
@@ -223,5 +230,21 @@ describe('showPairingModal', () => {
     expect(findModal()?.getAttribute('web-wallet-url')).toBe('');
     provider.emit('connect', { chainId: '0x539' });
     await result;
+  });
+
+  it('forwards theme from provider.getTheme() and lets options.theme override it', async () => {
+    const provider = new FakeProvider();
+    provider.theme = 'light';
+    const first = showPairingModal(provider);
+    await flush();
+    expect(findModal()?.getAttribute('theme')).toBe('light');
+    provider.emit('connect', { chainId: '0x539' });
+    await first;
+
+    const second = showPairingModal(provider, { theme: 'dark' });
+    await flush();
+    expect(findModal()?.getAttribute('theme')).toBe('dark');
+    provider.emit('connect', { chainId: '0x539' });
+    await second;
   });
 });

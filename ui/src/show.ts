@@ -4,6 +4,7 @@
 // this package adds no protocol surface.
 
 import { defineQrlPairingModal, isPairingUri, QrlPairingModal } from './element.js';
+import { isQrlUiTheme, type QrlUiTheme } from './theme.js';
 
 /**
  * Structural subset of QRLConnectProvider that the modal needs. Kept
@@ -18,6 +19,8 @@ export interface PairingProvider {
   /** Retires the current channel and any unconsumed pairing capability. */
   disconnect(): Promise<void>;
   isMobile(): boolean;
+  /** Optional UI theme configured on the provider ('dark', 'light', or 'system'). */
+  getTheme?(): QrlUiTheme | undefined;
   on(event: 'connect', listener: (info: { chainId: string }) => void): unknown;
   on(event: 'statusChanged', listener: (status: string) => void): unknown;
   off(event: 'connect', listener: (info: { chainId: string }) => void): unknown;
@@ -39,6 +42,11 @@ export interface ShowPairingOptions {
    * web-wallet action.
    */
   webWalletUrl?: string;
+  /**
+   * Color theme ('dark', 'light', or 'system'). Overrides `provider.getTheme()`
+   * when both are set; defaults to dark when neither is provided.
+   */
+  theme?: QrlUiTheme;
   /** Where to mount the modal. Default document.body. */
   container?: HTMLElement;
   /**
@@ -59,6 +67,15 @@ export async function showPairingModal(
   provider: PairingProvider,
   options: ShowPairingOptions = {}
 ): Promise<PairingResult> {
+  if (options.theme !== undefined && !isQrlUiTheme(options.theme)) {
+    throw new RangeError("showPairingModal theme must be 'dark', 'light', or 'system'");
+  }
+  const providerTheme = provider.getTheme?.();
+  if (providerTheme !== undefined && !isQrlUiTheme(providerTheme)) {
+    throw new RangeError("PairingProvider getTheme() must return 'dark', 'light', or 'system'");
+  }
+  const resolvedTheme = options.theme ?? providerTheme;
+
   const uri =
     options.fresh === true ? await provider.newConnection() : await provider.getConnectionURI();
 
@@ -75,6 +92,7 @@ export async function showPairingModal(
   defineQrlPairingModal();
   const modal = new QrlPairingModal();
   modal.setAttribute('uri', uri);
+  if (resolvedTheme !== undefined) modal.setAttribute('theme', resolvedTheme);
   if (options.walletName !== undefined) modal.setAttribute('wallet-name', options.walletName);
   if (options.walletUrl !== undefined) modal.setAttribute('wallet-url', options.walletUrl);
   if (options.webWalletUrl !== undefined) {

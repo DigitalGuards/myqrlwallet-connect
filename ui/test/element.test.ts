@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi, assert } from 'vitest';
 import { defineQrlPairingModal, QrlPairingModal } from '../src/element.js';
+import { isQrlUiTheme, QRL_UI_THEMES } from '../src/theme.js';
 
 const PAIR_URI = 'qrlconnect://pair?cid=abc&blob=def';
 
@@ -206,5 +207,49 @@ describe('<qrl-pairing-modal>', () => {
     expect(card?.getAttribute('aria-modal')).toBe('true');
     await flush();
     expect(shadow(el).activeElement).toBe(card);
+  });
+
+  describe('theme support', () => {
+    it('ships built-in light and system rules alongside dark defaults', () => {
+      expect(QRL_UI_THEMES).toEqual(['dark', 'light', 'system']);
+      expect(isQrlUiTheme('light')).toBe(true);
+      expect(isQrlUiTheme('sepia')).toBe(false);
+
+      const el = mount({ uri: PAIR_URI, theme: 'light' });
+      expect(el.theme).toBe('light');
+      const css = shadow(el).querySelector('style')?.textContent ?? '';
+      expect(css).toContain(':host([theme="light"])');
+      expect(css).toContain(':host([theme="system"])');
+      expect(css).toContain('--_qrl-default-bg: #ffffff;');
+      expect(css).toContain(
+        'color-scheme: var(--qrl-modal-color-scheme, var(--_qrl-default-scheme));'
+      );
+    });
+
+    it('syncs the theme property with the attribute and rejects invalid values', () => {
+      const el = mount({ uri: PAIR_URI });
+      expect(el.theme).toBeNull();
+      el.theme = 'light';
+      expect(el.getAttribute('theme')).toBe('light');
+      expect(el.theme).toBe('light');
+      el.theme = 'system';
+      expect(el.getAttribute('theme')).toBe('system');
+      el.theme = null;
+      expect(el.hasAttribute('theme')).toBe(false);
+      expect(el.theme).toBeNull();
+
+      el.setAttribute('theme', 'unknown');
+      expect(el.theme).toBeNull();
+      expect(() => Reflect.set(el, 'theme', 'unknown')).toThrow(RangeError);
+    });
+
+    it('upgrades a theme property assigned before custom element definition', () => {
+      defineQrlPairingModal();
+      const el = new QrlPairingModal();
+      Object.defineProperty(el, 'theme', { value: 'light', writable: true, configurable: true });
+      document.body.appendChild(el);
+      expect(el.getAttribute('theme')).toBe('light');
+      expect(Object.prototype.hasOwnProperty.call(el, 'theme')).toBe(false);
+    });
   });
 });

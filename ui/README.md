@@ -2,7 +2,7 @@
 
 Shared wallet connection helpers and the MyQRLWallet pairing dialog, for dApps using [`@qrlwallet/connect`](https://github.com/DigitalGuards/myqrlwallet-connect).
 
-- `<qrl-pairing-modal>`: shadow-DOM custom element with the MyQRLWallet QRL Blue palette (deep navy, sky-blue accent, ice-blue links), themeable with CSS custom properties.
+- `<qrl-pairing-modal>`: shadow-DOM custom element with built-in `'dark'`, `'light'`, and `'system'` themes (dark QRL Blue by default), plus CSS custom-property overrides.
 - `showPairingModal(provider)`: one-line helper that wires the modal to a connect provider and resolves when pairing finishes.
 - `createExtensionSession(provider, handlers)`: extension approval, restore, lock recovery, and explicit permission revocation.
 - `createStepAutoStart(options)` and `createSentTransactions(options)` from `@qrlwallet/connect-ui/flow`: open the wallet by itself when a step becomes the user's turn, and hold a step's button while its own transaction is awaited.
@@ -56,6 +56,7 @@ relay expiry.
 | `walletName`     | `"MyQRLWallet"`           | Dialog title branding                                                                                   |
 | `walletUrl`      | `https://myqrlwallet.com` | Get-the-wallet link under the title (app downloads; intentionally a different host than `webWalletUrl`) |
 | `webWalletUrl`   | `https://qrlwallet.com`   | Base URL for the "Open web wallet" action; pass `''` to hide it                                         |
+| `theme`          | `provider.getTheme()`     | `'dark'`, `'light'`, or `'system'` (defaults to dark when unset on both options and provider)           |
 | `container`      | `document.body`           | Mount point for the modal element                                                                       |
 | `mobileRedirect` | `true`                    | On mobile browsers navigate straight to the `qrlconnect://` deep link instead of showing a QR           |
 
@@ -70,10 +71,10 @@ defineQrlPairingModal();
 ```
 
 ```html
-<qrl-pairing-modal uri="qrlconnect://pair?..." status="waiting"></qrl-pairing-modal>
+<qrl-pairing-modal uri="qrlconnect://pair?..." status="waiting" theme="light"></qrl-pairing-modal>
 ```
 
-Attributes: `uri`, `status`, `wallet-name`, `wallet-url`, `web-wallet-url` (absent = default web wallet, empty string = hide the action). Events (bubbling, composed): `qrl-new-connection` when the user asks for a fresh pairing, `qrl-cancel` when the dialog is dismissed (header close button, Cancel action, Escape, or backdrop click). When using the element directly, handle `qrl-cancel` by awaiting `provider.disconnect()` before removal. The element renders nothing outside its own box: mount and remove it to show and hide.
+Attributes: `uri`, `status`, `wallet-name`, `wallet-url`, `web-wallet-url` (absent = default web wallet, empty string = hide the action), `theme` (`dark`, `light`, or `system`). Events (bubbling, composed): `qrl-new-connection` when the user asks for a fresh pairing, `qrl-cancel` when the dialog is dismissed (header close button, Cancel action, Escape, or backdrop click). When using the element directly, handle `qrl-cancel` by awaiting `provider.disconnect()` before removal. The element renders nothing outside its own box: mount and remove it to show and hide.
 
 ### The web-wallet handoff link
 
@@ -435,6 +436,7 @@ In markup: `<qrl-approval-hint wallet-name="MyQRLWallet" kind="paired" pending><
 | `pending`                            | Present while a wallet request is open. The hint shows once it has been present for `delay-ms` and goes when it is removed.                         |
 | `wallet-name`, `wallet-icon`, `kind` | The wallet. `kind` is `extension` (in this browser, the default) or `paired` (reached through relay pairing). The `wallet` property sets all three. |
 | `delay-ms`                           | Milliseconds before the hint shows. Default 2500, so a prompt that opens by itself never flashes it.                                                |
+| `theme`                              | `'dark'` (default), `'light'`, or `'system'` (follows `prefers-color-scheme`). Also available as the `theme` property.                              |
 
 The element sets `shown` on itself while the hint is visible.
 
@@ -446,18 +448,26 @@ The element sets `shown` on itself while the hint is visible.
 
 ## Theming
 
-Set CSS custom properties on the element or any ancestor:
+Both `<qrl-pairing-modal>` and `<qrl-approval-hint>` ship three built-in presets controlled by the `theme` attribute or `.theme` property (or `theme` on `QRLConnect` / `showPairingModal`):
 
-| Property                   | Default                                          | Role                                    |
+- `dark` (default when `theme` is omitted): deep navy card, sky-blue mark, ice-blue links.
+- `light`: white card, deep maritime ink, high-contrast cerulean links, light native `color-scheme`, and a soft daylight shadow.
+- `system`: follows `@media (prefers-color-scheme: light)` automatically.
+
+To customize individual tokens in any preset, set CSS custom properties on the element or any ancestor:
+
+| Property                   | Dark default / Light default                     | Role                                    |
 | -------------------------- | ------------------------------------------------ | --------------------------------------- |
-| `--qrl-modal-accent`       | `hsl(199 78% 55%)`                               | Sky-blue mark icon and keyboard focus   |
-| `--qrl-modal-bg`           | `hsl(222 38% 9%)`                                | Navy card background                    |
-| `--qrl-modal-fg`           | `hsl(210 30% 96%)`                               | Primary text                            |
-| `--qrl-modal-muted`        | `hsl(215 15% 66%)`                               | Secondary text                          |
-| `--qrl-modal-link`         | `hsl(196 60% 78%)`                               | Ice-blue links and button hover accents |
-| `--qrl-modal-border`       | `hsl(220 30% 17%)`                               | Card, section and button borders        |
+| `--qrl-modal-accent`       | `hsl(199 78% 55%)` / `hsl(206 90% 38%)`          | Brand mark icon and keyboard focus      |
+| `--qrl-modal-bg`           | `hsl(222 38% 9%)` / `#ffffff`                    | Card background                         |
+| `--qrl-modal-fg`           | `hsl(210 30% 96%)` / `hsl(216 58% 9%)`           | Primary text                            |
+| `--qrl-modal-muted`        | `hsl(215 15% 66%)` / `hsl(214 19% 40%)`          | Secondary text                          |
+| `--qrl-modal-link`         | `hsl(196 60% 78%)` / `hsl(203 92% 31%)`          | Links and button hover accents          |
+| `--qrl-modal-border`       | `hsl(220 30% 17%)` / `hsl(214 27% 89%)`          | Card, section and button borders        |
 | `--qrl-modal-radius`       | `12px`                                           | Card corner radius                      |
-| `--qrl-modal-backdrop`     | `rgb(0 0 0 / 70%)`                               | Backdrop overlay                        |
+| `--qrl-modal-backdrop`     | `rgb(0 0 0 / 70%)` / `rgb(10 21 38 / 38%)`       | Backdrop overlay                        |
+| `--qrl-modal-shadow`       | Dark / daylight elevation shadow                 | Card and light approval-hint shadow     |
+| `--qrl-modal-color-scheme` | `dark` / `light`                                 | Native control and scrollbar scheme     |
 | `--qrl-modal-font`         | Instrument Sans Variable, then system sans-serif | Body font family                        |
 | `--qrl-modal-heading-font` | Sora Variable, then body font                    | Heading font family                     |
 | `--qrl-modal-width`        | `24rem`                                          | Maximum dialog width                    |

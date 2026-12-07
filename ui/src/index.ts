@@ -1,4 +1,5 @@
 export { QrlPairingModal, defineQrlPairingModal, QRL_PAIRING_MODAL_TAG } from './element.js';
+export { isQrlUiTheme, QRL_UI_THEMES, type QrlUiTheme } from './theme.js';
 export {
   QrlApprovalHint,
   defineQrlApprovalHint,

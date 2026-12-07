@@ -447,6 +447,17 @@ export interface QrlTypedDataPayload {
 }
 export type QrlSignTypedDataParams = [string, QrlTypedDataPayload];
 
+/** UI theme preference shared with companion packages such as `@qrlwallet/connect-ui`. */
+export type QrlConnectTheme = 'dark' | 'light' | 'system';
+
+/** Supported UI theme preferences. */
+export const QRL_CONNECT_THEMES: readonly QrlConnectTheme[] = ['dark', 'light', 'system'];
+
+/** Check whether an unknown value is a supported UI theme preference. */
+export function isQrlConnectTheme(value: unknown): value is QrlConnectTheme {
+  return QRL_CONNECT_THEMES.some((theme) => theme === value);
+}
+
 /** QRL Connect configuration */
 export interface QRLConnectOptions {
   dappMetadata: DAppMetadata;
@@ -467,6 +478,12 @@ export interface QRLConnectOptions {
   announceProvider?: boolean;
   /** Override the EIP-6963 announce metadata (name / icon / rdns). */
   providerInfo?: EIP6963ProviderInfoOverride;
+  /**
+   * Preferred UI theme ('dark', 'light', or 'system') exposed via `getTheme()`
+   * and `setTheme()` for companion UI packages such as `@qrlwallet/connect-ui`.
+   * Adds no DOM dependencies to the core SDK.
+   */
+  theme?: QrlConnectTheme;
   /**
    * On mobile browsers, deep-link (`qrlconnect://resume`) to foreground the
    * wallet app when a restricted request is made while the wallet is absent

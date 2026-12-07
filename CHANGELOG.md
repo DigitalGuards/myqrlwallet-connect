@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.6.0] - 2026-12-07
+
+### Added
+
+- A theme preference for companion UI packages. `QRLConnect` takes an optional
+  `theme` option (`'dark'`, `'light'` or `'system'`), and the provider gains
+  `getTheme()` and `setTheme(theme)`. The library only stores the value; it adds
+  no DOM dependency. `QrlConnectTheme`, `QRL_CONNECT_THEMES` and
+  `isQrlConnectTheme` are exported. An unknown value throws a `RangeError`.
+
+### Companion release: `@qrlwallet/connect-ui` 0.7.0
+
+- Built-in light and system themes for the pairing modal and the approval hint:
+  a `theme` attribute and property (`dark`, `light`, `system`) on both elements,
+  and a `theme` option on `showPairingModal`, which falls back to the provider's
+  `getTheme()`. `system` follows the visitor's light or dark setting. Dark stays
+  the default, and explicit `--qrl-modal-*` properties win in every theme.
+- New public properties `--qrl-modal-shadow` and `--qrl-modal-color-scheme`.
+  The approval hint now also follows `--qrl-modal-bg`, `--qrl-modal-border` and
+  `--qrl-modal-shadow` when a page sets them.
+- `QrlUiTheme`, `QRL_UI_THEMES` and `isQrlUiTheme` are exported from the main
+  entry, `wallets` and `approval`. Works with `@qrlwallet/connect` 4.0.0 and later;
+  without `getTheme()` the modal stays dark unless a theme is passed.
+
 ## [5.5.0] - 2026-12-01
 
 ### Added
