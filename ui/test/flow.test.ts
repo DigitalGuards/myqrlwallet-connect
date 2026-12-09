@@ -7,6 +7,7 @@ import {
 } from '../src/flow.js';
 
 const HASH = `0x${'ab'.repeat(32)}`;
+const HASH_64_BYTES = `0x${'cd'.repeat(64)}`;
 
 interface Harness {
   readonly runs: string[];
@@ -476,7 +477,14 @@ describe('createSentTransactions', () => {
     expect(sent.get('other')).toBeUndefined();
   });
 
-  it('ignores anything that is not 0x plus 64 hex digits', () => {
+  it('records a 64-byte hash from a network with 512-bit hashes', () => {
+    const sent = createSentTransactions();
+    expect(sent.record('lock', HASH_64_BYTES, 1_000)).toBe(true);
+    expect(sent.get('lock')).toEqual({ hash: HASH_64_BYTES, at: 1_000 });
+    expect(sent.isHeld('lock', 1_001)).toBe(true);
+  });
+
+  it('ignores anything that is not 0x plus 64 or 128 hex digits', () => {
     const sent = createSentTransactions();
     for (const bad of [
       undefined,
@@ -490,6 +498,10 @@ describe('createSentTransactions', () => {
       `0x${'zz'.repeat(32)}`,
       HASH.slice(2),
       ` ${HASH}`,
+      `0x${'ab'.repeat(48)}`,
+      HASH_64_BYTES.slice(0, -1),
+      `${HASH_64_BYTES}0`,
+      `0x${'zz'.repeat(64)}`,
     ]) {
       expect(sent.record('lock', bad, 1)).toBe(false);
     }
