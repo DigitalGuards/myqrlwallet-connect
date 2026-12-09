@@ -799,7 +799,7 @@ btnCopyUri.addEventListener('click', async () => {
 // arrives or the hold (3 minutes by default) runs out, so a second click cannot
 // send a duplicate while the first is still awaited.
 const EXPLORER_TX_URL = 'https://shorscan.com/tx/';
-const EXPLORER_CHAIN_ID = '0x301825'; // the v3 testnet ShorScan indexes
+const EXPLORER_CHAIN_ID = '0x301826'; // Testnet v3 (chain 3151910), the network ShorScan indexes
 const SEND_KEY = 'send';
 const RECEIPT_POLL_MS = 5000;
 const sentTransactions = createSentTransactions();

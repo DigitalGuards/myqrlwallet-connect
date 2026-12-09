@@ -243,7 +243,7 @@ export function createStepAutoStart(options: StepAutoStartOptions = {}): StepAut
 
 /** A transaction hash a dApp recorded for a step. */
 export interface SentTransaction {
-  /** The `0x` plus 64 hex digits hash the wallet returned. */
+  /** The hash the wallet returned: `0x` plus 64 hex digits, or 128 on a network with 64-byte hashes. */
   readonly hash: string;
   /** The dApp clock value (milliseconds) when it was recorded. */
   readonly at: number;
@@ -259,8 +259,8 @@ export interface SentTransactionsOptions {
 export interface SentTransactions {
   /**
    * Record the hash a wallet returned for a step's own transaction. A value that is not
-   * `0x` plus 64 hex digits is ignored, because wallets differ in what they return. Returns
-   * whether it was recorded. Recording again for the same key replaces the earlier entry.
+   * `0x` plus 64 or 128 hex digits (a 32-byte or a 64-byte hash) is ignored, because wallets
+   * differ in what they return. Returns whether it was recorded. Recording again for the same key replaces the earlier entry.
    */
   record(key: string, hash: unknown, now: number): boolean;
   /** The recorded transaction for a step, for a link to the explorer, or undefined. */
@@ -275,7 +275,9 @@ export interface SentTransactions {
   clear(key: string): void;
 }
 
-const TX_HASH = /^0x[0-9a-fA-F]{64}$/;
+// 32-byte hashes, and the 64-byte hashes of QRL 2.0 networks built from the current node
+// (Testnet v3, chain 3151910).
+const TX_HASH = /^0x(?:[0-9a-fA-F]{64}|[0-9a-fA-F]{128})$/;
 
 /**
  * Remembers the transaction each step sent, so the dApp can show a link to the pending
