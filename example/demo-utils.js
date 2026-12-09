@@ -1,5 +1,5 @@
 export const QRL_ZERO_ADDRESS = `Q${'0'.repeat(128)}`;
-export const DEFAULT_DEMO_CHAIN_ID = '3151909';
+export const DEFAULT_DEMO_CHAIN_ID = '3151910';
 
 /** Convert a decimal QRL amount without rounding through floating point. */
 export function parseQuanta(value) {

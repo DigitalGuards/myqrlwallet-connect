@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [connect-ui 0.7.1] - 2026-12-09
+
+### Fixed
+
+- `@qrlwallet/connect-ui` 0.7.1: `createSentTransactions` records the 64-byte
+  transaction hashes (`0x` plus 128 hex digits) of QRL 2.0 networks built from
+  the current node, such as Testnet v3 (chain 3151910). Until now it ignored
+  them, so a dApp showed no pending link and did not hold the send button.
+  32-byte hashes are recorded as before.
+- The example links sends on ShorScan for chain 3151910 (`0x301826`), the
+  network ShorScan indexes, and its typed-data card starts on that chain.
+
 ## [5.6.0] - 2026-12-07
 
 ### Added
