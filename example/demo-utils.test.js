@@ -35,15 +35,15 @@ describe('example transaction values', () => {
 describe('example network and typed-data probe', () => {
   it('uses full-width addresses and the connected chain', () => {
     const account = `Q${'a'.repeat(128)}`;
-    const payload = makeTypedDemoPayload(account, '0x301826', 0);
-    expect(payload.domain.chainId).toBe('3151910');
+    const payload = makeTypedDemoPayload(account, '0x7e7e', 0);
+    expect(payload.domain.chainId).toBe('32382');
     expect(payload.domain.verifyingContract).toBe(QRL_ZERO_ADDRESS);
     expect(QRL_ZERO_ADDRESS).toHaveLength(129);
     expect(payload.message.account).toBe(account);
     expect(makeTypedDemoPayload(account, '0x2a', 0).domain.chainId).toBe('42');
   });
-  it('uses the Testnet v3 example profile before connecting', () => {
-    expect(makeTypedDemoPayload(null, null, 0).domain.chainId).toBe('3151910');
+  it('uses the QRL v2.0 RC1 Testnet example profile before connecting', () => {
+    expect(makeTypedDemoPayload(null, null, 0).domain.chainId).toBe('32382');
   });
   it.each(['0x0', '1337', '', null, '0x' + 'f'.repeat(65)])(
     'rejects an invalid wallet chain %s',
