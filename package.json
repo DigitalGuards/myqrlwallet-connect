@@ -48,14 +48,14 @@
   "dependencies": {
     "@noble/hashes": "^2.2.0",
     "@noble/post-quantum": "^0.5.4",
-    "@theqrl/mldsa87": "^2.2.0",
+    "@theqrl/mldsa87": "^2.2.1",
     "eventemitter3": "^5.0.1",
     "socket.io-client": "^4.8.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@size-limit/file": "^11.0.0",
-    "@theqrl/wallet.js": "^6.3.0",
+    "@theqrl/wallet.js": "^6.4.0",
     "@types/node": "^25.3.3",
     "@typescript-eslint/eslint-plugin": "^8.0.0",
     "@typescript-eslint/parser": "^8.0.0",
