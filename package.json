@@ -71,7 +71,7 @@
   "overrides": {
     "esbuild": "0.28.1",
     "vitest": {
-      "vite": "7.3.7"
+      "vite": "7.3.8"
     },
     "ws": "8.23.1"
   },
