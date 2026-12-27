@@ -914,9 +914,9 @@ btnSend.addEventListener('click', async () => {
     // The two transports need different tx shapes. The relay wallet
     // estimates gas itself, so it gets the minimal hex shape. The extension
     // feeds the dApp's fields straight into web3 signTransaction: it needs
-    // a numeric gas limit under both keys, a decimal-string value, and
-    // type "0x2" (its legacy gasPrice branch fails web3 gas validation).
-    // Shape device-verified on quantaswap.io, 2026-07-09.
+    // a numeric gas limit under both keys and type "0x2" (its legacy
+    // gasPrice branch fails web3 gas validation). The value is a hex
+    // quantity for both, as everywhere in JSON-RPC.
     let txParams;
     if (QRL_EXTENSION_RDNS.has(activeProviderInfo?.rdns)) {
       let gasLimit = 100000;
@@ -933,7 +933,7 @@ btnSend.addEventListener('click', async () => {
         from,
         to,
         chainId,
-        value: weiValue.toString(),
+        value: '0x' + weiValue.toString(16),
         gas: gasLimit,
         gasLimit,
         type: '0x2',
