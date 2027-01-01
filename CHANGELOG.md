@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wallet keeps a pairing. The advice to treat a stored session as a wallet that
   any request brings back is gone.
 
+### Fixed
+
+- The example asks the wallets to announce themselves when its script is
+  complete. A browser extension answers at once and is restored in that moment;
+  until now this ran too early and left a `ReferenceError` in the console.
+
 ## [connect-ui 0.7.1] - 2026-12-09
 
 ### Fixed
