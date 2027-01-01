@@ -1,4 +1,10 @@
-import { planDisconnect } from './demo-utils.js';
+import { planDisconnect, savedPairingCounts } from './demo-utils.js';
+
+const LOOKING = 'Looking for the wallet from your last visit...';
+const SILENT =
+  'The wallet from your last visit does not answer. Open it and reload this page, or press New Connection.';
+/** While the wallet is there, the time is noted this often. */
+const NOTE_EVERY_MS = 10 * 60 * 1000;
 
 /**
  * The relay (QRL Connect) connection flow of the example: pairing, New
@@ -15,6 +21,9 @@ import { planDisconnect } from './demo-utils.js';
  * page without an account request. Events are ignored while an own call is in
  * flight. The counter is released in a finally block, so no flag outlives a call.
  *
+ * A pairing saved by an earlier visit is no connected wallet. Its account comes
+ * onto the page when the wallet answers, see `savedPairingCounts`.
+ *
  * @param {object} deps
  * @param {object} deps.qrl                    The QRLConnect provider.
  * @param {object} deps.status                 ConnectionStatus values.
@@ -22,6 +31,8 @@ import { planDisconnect } from './demo-utils.js';
  * @param {() => unknown} deps.getActive       The provider currently in use.
  * @param {(provider: unknown, info: unknown) => void} deps.setActive
  * @param {() => unknown} deps.getActiveInfo
+ * @param {object} deps.walletSeen             When the paired wallet was last there, kept across
+ *                                             visits: `read()` (time or null) and `mark()`.
  * @param {object} deps.ui                     Callbacks into the page.
  */
 export function createRelayFlow({
@@ -31,10 +42,39 @@ export function createRelayFlow({
   getActive,
   setActive,
   getActiveInfo,
+  walletSeen,
   ui,
 }) {
   let relayAccountRequest = null;
   let ownCalls = 0;
+  /** True once the wallet has answered on this page. Saved data never sets it. */
+  let answeredHere = false;
+  let lastStatus = null;
+  let lastNote = Date.now();
+  /** True while another tab of this browser holds the pairing and this page shows the picker. */
+  let heldElsewhere = false;
+
+  const stillCounts = () =>
+    savedPairingCounts({
+      answeredHere,
+      isMobile: qrl.isMobile(),
+      accounts: qrl.getAccounts(),
+      lastSeen: walletSeen.read(),
+      now: Date.now(),
+    });
+
+  function walletAnswered() {
+    answeredHere = true;
+    walletSeen.mark();
+  }
+
+  function noteWallet() {
+    const now = Date.now();
+    // A tick that comes late: the computer slept, and how long the wallet was there is unknown.
+    const onTime = now - lastNote < 2 * NOTE_EVERY_MS;
+    lastNote = now;
+    if (onTime && lastStatus === status.CONNECTED) walletSeen.mark();
+  }
 
   async function ownCall(call) {
     ownCalls += 1;
@@ -100,7 +140,62 @@ export function createRelayFlow({
     }
   }
 
+  /**
+   * At page load, when the provider has a saved pairing and is looking for its
+   * wallet. The wallet stays the active one while the page has no account, so
+   * its answer and the answers to requests from before the reload find the page.
+   */
+  function restoreSaved() {
+    ui.log('Found a saved session, checking if your wallet is still reachable...', 'info');
+    setActive(qrl, relayInfo);
+    ui.syncApprovalWallet(relayInfo);
+    if (stillCounts()) {
+      ui.showConnectedUI(qrl.getAccounts(), relayInfo);
+      // The provider started to reconnect when it was created. Its first status
+      // event is still to come, so getStatus() says "disconnected" here.
+      ui.updateStatus(status.RECONNECTING);
+    } else {
+      ui.showSavedPairing(LOOKING);
+    }
+  }
+
+  function onStatusChanged(next) {
+    // The wallet left the channel just now, so it was there until now. A page
+    // that lost its own socket cannot tell: it may have slept for hours.
+    if (lastStatus === status.CONNECTED && next === status.WAITING) walletSeen.mark();
+    lastStatus = next;
+    if (getActive() !== qrl) return;
+    if (next !== status.CONNECTED && !answeredHere && qrl.hasStoredSession() && !stillCounts()) {
+      // The provider looks for the wallet of the saved pairing, also each time
+      // the tab comes back into view. A disconnect event ends the search.
+      ui.showSavedPairing(LOOKING);
+      return;
+    }
+    // A paired session outlives the wallet app's socket: WAITING with session
+    // keys in hand means "wallet app backgrounded", and the code on the page is
+    // not waiting for a scan. Actions stay usable: the relay buffers the request
+    // and, on mobile, the SDK deep-links the wallet app awake.
+    if (next === status.WAITING && qrl.isPaired()) {
+      ui.setStatus(
+        'yellow',
+        qrl.isMobile()
+          ? 'Wallet app in background - actions will reopen it'
+          : 'Wallet app in background - open MyQRLWallet to answer a request'
+      );
+      return;
+    }
+    ui.updateStatus(next);
+  }
+
   function onConnect({ chainId }) {
+    walletAnswered();
+    if (getActive() === null && heldElsewhere) {
+      // The tab that held the pairing is closed.
+      setActive(qrl, relayInfo);
+      ui.syncApprovalWallet(relayInfo);
+    }
+    if (getActive() !== qrl) return;
+    heldElsewhere = false;
     ui.log(`Wallet connected (chainId: ${chainId})`, 'success');
     ui.updateStatus(status.CONNECTED);
     // A fresh SDK pairing is not authorized until the dApp explicitly asks.
@@ -115,6 +210,7 @@ export function createRelayFlow({
       status: qrl.getStatus(),
       ownCallInFlight: ownCalls > 0,
       hasStoredSession: qrl.hasStoredSession(),
+      pairingCounts: stillCounts(),
     });
 
     if (plan === 'own-call') return;
@@ -130,10 +226,22 @@ export function createRelayFlow({
       // and let the user pair again without reloading the page. Owned elsewhere:
       // another tab owns the pairing and this tab leaves it alone, so nothing
       // here can resume it.
+      heldElsewhere = plan === 'show-owned-elsewhere';
       ui.log(message, 'info');
       ui.updateStatus(status.DISCONNECTED);
       ui.showDisconnectedUI();
       ui.setStatus('yellow', message);
+      return;
+    }
+
+    if (plan === 'show-silent-wallet') {
+      // Asleep on another device, or it ended the pairing more than a day ago:
+      // from here both look the same. So no account, and no promise that a
+      // request would arrive. The saved pairing stays: after a reload, or when
+      // this tab comes back into view, the provider looks for the wallet again.
+      answeredHere = false;
+      ui.log('The wallet of the saved session does not answer.', 'info');
+      ui.showSavedPairing(SILENT);
       return;
     }
 
@@ -147,9 +255,14 @@ export function createRelayFlow({
       // wallet): any action revives it - the request is relay-buffered and, on
       // mobile, deep-links the wallet app awake. Do NOT rotate to a fresh
       // pairing here: that would orphan the wallet side's session.
-      ui.setStatus('yellow', 'Wallet app offline - an action (or opening MyQRLWallet) resumes it');
+      ui.setStatus(
+        'yellow',
+        qrl.isMobile()
+          ? 'Wallet app offline - actions will reopen it'
+          : 'Wallet app offline - open MyQRLWallet to answer a request'
+      );
       ui.log(
-        'Wallet unreachable right now; session kept. Sending a request reopens the app.',
+        'Wallet unreachable right now; session kept. A request waits for it for up to 5 minutes.',
         'info'
       );
       return;
@@ -194,6 +307,7 @@ export function createRelayFlow({
       ui.clearAccount();
       return;
     }
+    walletAnswered();
     ui.log(`Accounts: ${ui.accountListForDisplay(accounts)}`, 'success', accounts.join(', '));
     ui.showConnectedUI(accounts, getActiveInfo());
   }
@@ -203,6 +317,13 @@ export function createRelayFlow({
     qrl.on('connect', onConnect);
     qrl.on('disconnect', onDisconnect);
     qrl.on('accountsChanged', onAccountsChanged);
+    qrl.on('statusChanged', onStatusChanged);
+    setInterval(noteWallet, NOTE_EVERY_MS);
+  }
+
+  /** The user picked another wallet: the saved pairing no longer comes onto the page by itself. */
+  function otherWalletChosen() {
+    heldElsewhere = false;
   }
 
   async function connectViaRelay(detail) {
@@ -249,6 +370,9 @@ export function createRelayFlow({
 
   return {
     attach,
+    otherWalletChosen,
+    restoreSaved,
+    onStatusChanged,
     onConnect,
     onDisconnect,
     onAccountsChanged,

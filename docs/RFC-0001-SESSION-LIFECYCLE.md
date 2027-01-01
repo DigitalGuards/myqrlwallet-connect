@@ -18,6 +18,7 @@ Current timer/heuristic inventory (all still live):
 |---|---|---|
 | Reconnect wallet probe | SDK | 12s |
 | dApp rejoin grace | wallet | 90s (re-armed while approval pending, cap 10 min) |
+| dApp memory after that grace | web wallet 3.6.0 and later | 24 h since both were last in the channel, at most 5 dApps, within the session TTL; before, the pairing ended with the grace |
 | Relay ping reap | relay | production handshake: 4s interval + 20s timeout (code default 25s + 20s); messages written to a dead socket in that window are lost |
 | Message buffer | relay | 50 msgs / 5 min |
 | Request timeout | SDK | 5 min |

@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   canonicalChainId,
   makeTypedDemoPayload,
+  PAIRING_MEMORY_MS,
   parseQuanta,
   planDisconnect,
   QRL_ZERO_ADDRESS,
+  savedPairingCounts,
 } from './demo-utils.js';
 
 describe('example transaction values', () => {
@@ -53,6 +55,44 @@ describe('example network and typed-data probe', () => {
   );
 });
 
+describe('savedPairingCounts', () => {
+  const now = 1_800_000_000_000;
+  const saved = {
+    answeredHere: false,
+    isMobile: false,
+    accounts: ['Q1'],
+    lastSeen: now - 60_000,
+    now,
+  };
+
+  it('needs an answer on this page on a computer', () => {
+    expect(savedPairingCounts(saved)).toBe(false);
+    expect(savedPairingCounts({ ...saved, answeredHere: true })).toBe(true);
+    // A pairing without an approved account is a connected wallet too.
+    expect(savedPairingCounts({ ...saved, answeredHere: true, accounts: [] })).toBe(true);
+  });
+
+  it('takes a saved account on a phone, where the wallet app sleeps behind the browser', () => {
+    expect(savedPairingCounts({ ...saved, isMobile: true })).toBe(true);
+    expect(savedPairingCounts({ ...saved, isMobile: true, accounts: [] })).toBe(false);
+  });
+
+  it('ends a day after the wallet was last there, everywhere', () => {
+    for (const where of [{ answeredHere: true }, { isMobile: true }]) {
+      const at = (lastSeen) => savedPairingCounts({ ...saved, ...where, lastSeen });
+      expect(at(now - PAIRING_MEMORY_MS + 1)).toBe(true);
+      expect(at(now - PAIRING_MEMORY_MS)).toBe(false);
+      // A clock that was set back proves nothing either.
+      expect(at(now + PAIRING_MEMORY_MS)).toBe(false);
+    }
+  });
+
+  it('takes only an answer when no time was noted', () => {
+    expect(savedPairingCounts({ ...saved, lastSeen: null, isMobile: true })).toBe(false);
+    expect(savedPairingCounts({ ...saved, lastSeen: null, answeredHere: true })).toBe(true);
+  });
+});
+
 describe('planDisconnect', () => {
   const base = {
     reason: undefined,
@@ -60,6 +100,7 @@ describe('planDisconnect', () => {
     status: 'disconnected',
     ownCallInFlight: false,
     hasStoredSession: false,
+    pairingCounts: true,
   };
 
   it('ignores every event while the example\'s own pairing call runs', () => {
@@ -91,6 +132,16 @@ describe('planDisconnect', () => {
       'show-offline-hint'
     );
     expect(planDisconnect({ ...base, hasStoredSession: true })).toBe('show-offline-hint');
+  });
+
+  it('has no resume hint for a saved pairing that does not count', () => {
+    const silent = { ...base, hasStoredSession: true, pairingCounts: false };
+    expect(planDisconnect({ ...silent, reason: 'wallet_away' })).toBe('show-silent-wallet');
+    expect(planDisconnect(silent)).toBe('show-silent-wallet');
+    expect(planDisconnect({ ...silent, reason: 'owned_by_another_tab' })).toBe(
+      'show-owned-elsewhere'
+    );
+    expect(planDisconnect({ ...silent, hasStoredSession: false })).toBe('regenerate');
   });
 
   it('regenerates after a wallet-initiated disconnect and reports other pages as status only', () => {

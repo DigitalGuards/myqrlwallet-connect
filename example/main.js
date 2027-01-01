@@ -151,6 +151,21 @@ function updateStatus(status) {
   statusText.textContent = cfg.label;
 }
 
+// When the paired wallet was last there, for the next visit to this page.
+const WALLET_SEEN_KEY = 'qrlconnect:wallet-seen';
+const walletSeen = {
+  read() {
+    try {
+      const time = Number(localStorage.getItem(WALLET_SEEN_KEY) ?? NaN);
+      return Number.isFinite(time) ? time : null;
+    } catch { return null; }
+  },
+  mark() {
+    try { localStorage.setItem(WALLET_SEEN_KEY, String(Date.now())); }
+    catch { /* Without storage the next visit waits for the wallet's answer. */ }
+  },
+};
+
 // Direct status writer for non-relay flows (e.g. extension), so we don't
 // reuse the relay-specific labels in `STATUS_CONFIG`.
 function setStatus(color, label) {
@@ -422,18 +437,42 @@ function showDisconnectedUI() {
   showPicker();
 }
 
+// A pairing saved by an earlier visit, whose wallet has not answered on this
+// page. There is no account to show and nobody to send a request to. The three
+// buttons work: a new code, another wallet, or an end to the saved pairing.
+function showSavedPairing(label) {
+  endPending();
+  connectedAccount = null;
+  connectedChainId = null;
+  accountInfo.classList.add('hidden');
+  qrContainer.classList.add('hidden');
+  uriDisplay.classList.add('hidden');
+  desktopActions.classList.add('hidden');
+  hidePicker();
+  btnNewConn.classList.remove('hidden');
+  btnSwitchWallet.classList.remove('hidden');
+  btnDisconnect.classList.remove('hidden');
+  btnSend.disabled = true;
+  btnSign.disabled = true;
+  btnSignTyped.disabled = true;
+  btnRpc.disabled = true;
+  if (!typedEdited) refreshTypedPlaceholder();
+  setStatus('yellow', label);
+}
+
 // ─── SDK event wiring (relay flow) ───────────────────────
 // The flow itself lives in relay-flow.js so it can be tested without a page.
 const relayFlow = createRelayFlow({
   qrl,
   status: ConnectionStatus,
-  relayInfo: { name: QRL_CONNECT_PROVIDER_INFO.name, rdns: QRL_CONNECT_RDNS },
+  relayInfo: QRL_CONNECT_PROVIDER_INFO,
   getActive: () => activeProvider,
   setActive: (provider, info) => {
     activeProvider = provider;
     activeProviderInfo = info;
   },
   getActiveInfo: () => activeProviderInfo,
+  walletSeen,
   ui: {
     log: (...args) => log(...args),
     setStatus: (...args) => setStatus(...args),
@@ -441,6 +480,7 @@ const relayFlow = createRelayFlow({
     showDisconnectedUI: () => showDisconnectedUI(),
     hidePicker: () => hidePicker(),
     showConnectedUI: (...args) => showConnectedUI(...args),
+    showSavedPairing: (...args) => showSavedPairing(...args),
     syncApprovalWallet: (...args) => syncApprovalWallet(...args),
     walletRequest: (...args) => walletRequest(...args),
     accountForDisplay: (...args) => accountForDisplay(...args),
@@ -484,19 +524,6 @@ qrl.on('chainChanged', (chainId) => {
   connectedChainId = null;
   try { connectedChainId = canonicalChainId(chainId); } catch { /* Next request rechecks the chain. */ }
   if (!typedEdited) refreshTypedPlaceholder();
-});
-
-qrl.on('statusChanged', (status) => {
-  if (activeProvider !== qrl) return;
-  // A paired session outlives the wallet app's socket: WAITING with session
-  // keys in hand means "wallet app backgrounded", not "waiting for a scan".
-  // Actions stay usable - the relay buffers the request and, on mobile, the
-  // SDK deep-links the wallet app awake.
-  if (status === ConnectionStatus.WAITING && qrl.isPaired()) {
-    setStatus('yellow', 'Wallet app in background - actions will reopen it');
-    return;
-  }
-  updateStatus(status);
 });
 
 // A same-device return redirect reloads this page, destroying the awaiting
@@ -650,6 +677,7 @@ async function connectWith(detail) {
 
 async function connectViaExtension(detail, restore = false) {
   disposeExtensionSession();
+  relayFlow.otherWalletChosen();
   activeProvider = detail.provider;
   activeProviderInfo = detail.info;
   syncApprovalWallet(activeProviderInfo);
@@ -1030,7 +1058,7 @@ btnSign.addEventListener('click', async () => {
     signResult.textContent = failureText(err);
     signResult.classList.remove('hidden');
   } finally {
-    btnSign.disabled = activeProvider !== qrl && !connectedAccount;
+    btnSign.disabled = !connectedAccount;
     btnSign.textContent = 'Sign Message';
   }
 });
@@ -1093,7 +1121,7 @@ btnSignTyped.addEventListener('click', async () => {
     signTypedResult.textContent = failureText(err);
     signTypedResult.classList.remove('hidden');
   } finally {
-    btnSignTyped.disabled = !activeProvider || (activeProvider !== qrl && !connectedAccount);
+    btnSignTyped.disabled = !connectedAccount;
     btnSignTyped.textContent = 'Sign Typed Data';
   }
 });
@@ -1126,7 +1154,7 @@ btnRpc.addEventListener('click', async () => {
     rpcResult.textContent = failureText(err);
     rpcResult.classList.remove('hidden');
   } finally {
-    btnRpc.disabled = activeProvider !== qrl && !connectedAccount;
+    btnRpc.disabled = !connectedAccount;
   }
 });
 
@@ -1136,33 +1164,14 @@ log(`Platform: ${navigator.userAgent.includes('Mobile') ? 'Mobile' : 'Desktop'}`
 
 // Auto-reconnect to a stored relay session if one is present.
 //
-// hasStoredSession() is presence-only (a saved localStorage record within
-// its TTL), NOT proof the wallet is still reachable. The SDK's reconnect()
-// (fired in the QRLConnect constructor) reads the relay roster; a wallet
-// that stays absent past the probe window surfaces a 'disconnect', which our
-// handler above keeps as a revivable "wallet offline" state rather than
-// forcing a fresh pairing.
+// hasStoredSession() is presence-only: a saved localStorage record within its
+// TTL. It says nothing about the wallet, which may have ended the pairing while
+// this page was closed. The SDK is already looking for that wallet (reconnect()
+// runs in the QRLConnect constructor), and the account comes onto the page when
+// the wallet answers. A wallet that stays absent past the probe window surfaces
+// a 'disconnect' event, and the flow then says that it does not answer.
 if (qrl.hasStoredSession()) {
-  log('Found a saved session, checking if your wallet is still reachable...', 'info');
-  activeProvider = qrl;
-  activeProviderInfo = {
-    name: QRL_CONNECT_PROVIDER_INFO.name,
-    rdns: QRL_CONNECT_RDNS,
-  };
-  syncApprovalWallet(QRL_CONNECT_PROVIDER_INFO);
-  hidePicker();
-  // The stored session carries the paired accounts: show the connected
-  // surface right away so actions stay usable while the wallet app is
-  // asleep. A tapped action re-joins the channel, gets buffered by the
-  // relay, and on mobile deep-links the wallet app awake.
-  const cachedAccounts = qrl.getAccounts();
-  if (cachedAccounts.length > 0) {
-    showConnectedUI(cachedAccounts, activeProviderInfo);
-  }
-  // Reflect the SDK's actual current status. reconnect() already ran in the
-  // constructor (before our statusChanged listener was attached), so read it
-  // directly instead of assuming RECONNECTING.
-  updateStatus(qrl.getStatus());
+  relayFlow.restoreSaved();
 } else {
   log('No stored session. Pick a wallet to start.', 'info');
 }
