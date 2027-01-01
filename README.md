@@ -141,9 +141,9 @@ The main class. Creates a connection manager and EIP-1193 provider.
 | `isConnected()`               | Whether the wallet is connected                                     |
 | `isPaired()`                  | Whether a pairing exists, even while the wallet app is backgrounded |
 | `isWalletPresent()`           | Whether the wallet is currently live in the relay channel           |
-| `getAccounts()`               | Get connected accounts                                              |
+| `getAccounts()`               | The accounts of the pairing, after a reload the saved ones (see [Sessions](#sessions)) |
 | `getStatus()`                 | Current connection status                                           |
-| `hasStoredSession()`          | Check if a reconnectable session exists in local storage            |
+| `hasStoredSession()`          | Whether this browser has a saved pairing. Says nothing about the wallet (see [Sessions](#sessions)) |
 | `newConnection()`             | Reset current pairing and generate a new channel/URI                |
 | `disconnect()`                | End the session                                                     |
 | `getChannelId()`              | Get the current relay channel ID (useful for debugging)             |
@@ -365,8 +365,8 @@ for that reason, the SDK drops it locally, releases its Web Lock, emits
 `getConnectionURI()` or `newConnection()` on the same provider. The relay then
 never hears from this browser about the old channel. A wallet that is still
 joined ends its side on its own stale-session timer, and the relay removes the
-channel when it expires. The other reasons are `wallet_away` (pairing kept, any
-request resumes it) and `owned_by_another_tab` (another tab owns the pairing;
+channel when it expires. The other reasons are `wallet_away` (the wallet is not
+there; the pairing is kept and a request waits for the wallet) and `owned_by_another_tab` (another tab owns the pairing;
 this tab waits for the lock answer before it joins, closes or writes anything,
 and rejects with `SessionOwnedByAnotherTabError` when it is not granted). A
 `disconnect` event with a reason can arrive in a tab that was never connected.
@@ -385,13 +385,73 @@ A paired session also survives the wallet app being backgrounded or closed. On t
 - On mobile browsers, an approval-needing request also fires a `qrlconnect://` deep link that brings the wallet app to the foreground (disable with `walletRedirectOnRequest: false`). `qrl_requestAccounts` never redirects: dApps call it on page load without a user gesture.
 - Use `isPaired()` to tell "wallet away, session intact" apart from "never paired" when `getStatus()` is not `connected`.
 
-Recommended lifecycle:
+### Show an account only after the wallet has answered
 
-- Use `hasStoredSession()` on page load to decide whether to show reconnect state/UI
+The browser and the wallet each keep their own copy of a pairing, and the wallet
+can end it while your page is closed: the user disconnected there, or the two
+have not met for too long. The relay passes that on for a day at most. So after a
+reload `hasStoredSession()` and `getAccounts()` tell you about the last visit. If
+the page shows that account as connected, its buttons may lead nowhere.
+
+- **At page load** say that you are looking for the wallet, and show no account yet.
+- **`connect`**, or `accountsChanged` with an account, is the wallet's answer. Show
+  the account now. `getAccounts()` has it, so there is nothing to ask again.
+- **`disconnect` with `reason: 'wallet_away'`** comes after 12 seconds without the
+  wallet. If it has not answered on this page, say so and offer
+  `newConnection()`. The SDK looks again when the page is reloaded, when its tab
+  comes back into view, when the browser is online again, and for a request.
+- **On a phone** the wallet app sleeps behind your page and cannot answer. There
+  you can show the saved account at once if the wallet was last there less than 24
+  hours ago, because the next request opens the app. The SDK does not store that
+  time: note it when `connect` fires.
+
+```typescript
+const DAY = 24 * 60 * 60 * 1000;
+let mayShowAccount = false;
+
+if (qrl.hasStoredSession()) {
+  const [saved] = qrl.getAccounts();
+  const lastThere = Number(localStorage.getItem('wallet-last-there') ?? 0);
+  mayShowAccount = Boolean(saved) && qrl.isMobile() && Date.now() - lastThere < DAY;
+  if (mayShowAccount) showAccount(saved);
+  else showLookingForWallet();
+}
+
+qrl.on('connect', () => {
+  mayShowAccount = true;
+  localStorage.setItem('wallet-last-there', String(Date.now()));
+  const [account] = qrl.getAccounts();
+  if (account) showAccount(account);
+  else requestAccount(); // a new pairing: qrl_requestAccounts
+});
+
+qrl.on('disconnect', ({ reason }) => {
+  if (reason === 'wallet_away') {
+    // The pairing is kept. An account on the page stays: its requests wait for the wallet.
+    if (!mayShowAccount) showWalletDoesNotAnswer();
+  } else if (reason === 'owned_by_another_tab' || !qrl.hasStoredSession()) {
+    // Another tab has the pairing, or it is over.
+    mayShowAccount = false;
+    showConnectButton();
+  }
+});
+```
+
+[`example/relay-flow.js`](example/relay-flow.js) is a complete version with tests. It
+also ignores the `disconnect` event that your own `getConnectionURI()`,
+`newConnection()` or `disconnect()` call causes.
+
+How long the wallet keeps a pairing after your page has left: the web wallet
+(3.6.0 and later) up to 24 hours, or until it is logged out. The phone app 1.6.0
+and the desktop wallet 1.5.0 end it after 90 seconds.
+
+### Recommended lifecycle
+
+- Use `hasStoredSession()` on page load to decide whether to look for the wallet of the last visit, and show its account when the wallet has answered
 - Keep a single `QRLConnect` instance for the page lifetime
 - Use `newConnection()` when the user explicitly wants to pair a different wallet
 - Use `statusChanged` for UI state transitions instead of relying on internals
-- On a `disconnect` event, check `hasStoredSession()`: if a session is still stored the wallet is merely unreachable (revived by any request); only re-pair when it is gone. The exception is `reason: 'owned_by_another_tab'`: the stored session belongs to another tab, so do not re-pair from this tab
+- On a `disconnect` event, check `hasStoredSession()`: while a session is stored, do not re-pair by yourself. The wallet may only be asleep. Offer `newConnection()` and let the user decide. The exception is `reason: 'owned_by_another_tab'`: the stored session belongs to another tab, so do not re-pair from this tab
 - A `disconnect` event with `reason: 'session_not_restorable'` means the stored pairing was dropped; show the connect UI and pair again
 
 ## How the relay works

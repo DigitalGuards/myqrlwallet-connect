@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import EventEmitter from 'eventemitter3';
 
 // The flow runs against the real provider. Only the connection manager under it
@@ -17,7 +17,7 @@ class FakeManager extends EventEmitter {
     return this.status;
   }
   getDisconnectReason() {
-    return null;
+    return this.reason ?? null;
   }
   getAccounts() {
     return this.accounts;
@@ -29,7 +29,7 @@ class FakeManager extends EventEmitter {
     return this.channel;
   }
   isPaired() {
-    return this.status === 'connected';
+    return this.paired ?? this.status === 'connected';
   }
   isWalletPresent() {
     return this.status === 'connected';
@@ -44,7 +44,8 @@ class FakeManager extends EventEmitter {
   ensureChannelJoined() {
     return Promise.resolve(this.status === 'connected');
   }
-  setStatus(status) {
+  setStatus(status, reason = null) {
+    this.reason = reason;
     if (status === this.status) return;
     this.status = status;
     this.emit('status_changed', status);
@@ -97,6 +98,21 @@ class FakeManager extends EventEmitter {
     this.setStatus('key_exchange');
     this.setStatus('connected');
   }
+  /** The provider looks for the wallet of a saved pairing and finds it. */
+  walletAnswers() {
+    this.searches();
+    this.setStatus('connected');
+  }
+  /** The same search: the wallet is not in the channel yet. */
+  searches() {
+    this.paired = true;
+    this.setStatus('reconnecting');
+    this.setStatus('waiting');
+  }
+  /** Nobody came within the probe window. */
+  givesUp() {
+    this.setStatus('disconnected', 'wallet_away');
+  }
 }
 
 vi.mock('../src/ConnectionManager.js', () => ({
@@ -115,8 +131,12 @@ const STATUS = {
   CONNECTING: 'connecting',
   WAITING: 'waiting',
   CONNECTED: 'connected',
+  RECONNECTING: 'reconnecting',
 };
 const RELAY_INFO = { name: 'MyQRLWallet', rdns: 'com.qrlwallet.connect' };
+const HOUR = 60 * 60 * 1000;
+const LOOKING = expect.stringMatching(/^Looking for the wallet/);
+const SILENT = expect.stringMatching(/does not answer/);
 
 function setup() {
   const qrl = new QRLConnectProvider({
@@ -130,12 +150,18 @@ function setup() {
     account: null,
     disconnectOffered: false,
     pickerShown: false,
+    label: null,
   };
+  const seen = { at: null };
   const calls = [];
   const ui = {
     log: vi.fn(),
-    setStatus: vi.fn(),
-    updateStatus: vi.fn(),
+    setStatus: vi.fn((color, label) => {
+      page.label = label;
+    }),
+    updateStatus: vi.fn((status) => {
+      page.label = status;
+    }),
     showDisconnectedUI: vi.fn(() => {
       // Like the page: a disconnected page has no active wallet.
       page.active = null;
@@ -156,6 +182,10 @@ function setup() {
       page.account = accounts[0];
       page.disconnectOffered = true;
       page.pickerShown = false;
+    }),
+    showSavedPairing: vi.fn((label) => {
+      page.account = null;
+      page.label = label;
     }),
     clearAccount: vi.fn(() => {
       page.account = null;
@@ -185,10 +215,16 @@ function setup() {
       page.info = info;
     },
     getActiveInfo: () => page.info,
+    walletSeen: {
+      read: () => seen.at,
+      mark: () => {
+        seen.at = Date.now();
+      },
+    },
     ui,
   });
   flow.attach();
-  return { qrl, flow, ui, page, calls };
+  return { qrl, flow, ui, page, calls, seen };
 }
 
 /** A page whose wallet is paired, connected and authorized. */
@@ -198,6 +234,17 @@ function connectedPage() {
   ctx.page.info = RELAY_INFO;
   manager.status = 'connected';
   manager.accounts = [ACCOUNT];
+  return ctx;
+}
+
+/** A page that opens with a pairing an earlier visit has saved. */
+function returningPage({ mobile = false, lastSeen = Date.now() - HOUR } = {}) {
+  const ctx = setup();
+  vi.spyOn(ctx.qrl, 'isMobile').mockReturnValue(mobile);
+  ctx.seen.at = lastSeen;
+  manager.stored = true;
+  manager.accounts = [ACCOUNT];
+  ctx.flow.restoreSaved();
   return ctx;
 }
 
@@ -340,5 +387,232 @@ describe('example relay flow, driven through the real provider', () => {
     await vi.waitFor(() => {
       expect(ui.showQR).toHaveBeenCalledTimes(1);
     });
+  });
+});
+
+describe('a pairing saved by an earlier visit', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('on a computer shows no account before the wallet has answered, and none when it stays silent', () => {
+    const { ui, page, qrl } = returningPage();
+    expect(page).toMatchObject({ account: null, active: qrl, label: LOOKING });
+
+    manager.searches();
+    expect(page).toMatchObject({ account: null, label: LOOKING });
+
+    manager.givesUp();
+    expect(page).toMatchObject({ account: null, active: qrl, label: SILENT });
+    expect(ui.showConnectedUI).not.toHaveBeenCalled();
+    // The pairing itself is kept: no new code, no picker.
+    expect(ui.showQR).not.toHaveBeenCalled();
+    expect(ui.showDisconnectedUI).not.toHaveBeenCalled();
+  });
+
+  it('comes back without a question once the wallet answers', () => {
+    const { page, calls, seen } = returningPage({ lastSeen: null });
+
+    manager.walletAnswers();
+
+    expect(page).toMatchObject({ account: ACCOUNT, label: 'connected' });
+    expect(calls).not.toContain('walletRequest qrl_requestAccounts');
+    expect(seen.at).toBeGreaterThan(Date.now() - 1000);
+  });
+
+  it('keeps the account when a wallet that has answered goes away', () => {
+    const { page, ui } = returningPage();
+    manager.walletAnswers();
+
+    manager.setStatus('waiting');
+    expect(page.label).toMatch(/open MyQRLWallet to answer/);
+    manager.givesUp();
+
+    expect(page.account).toBe(ACCOUNT);
+    expect(page.label).toMatch(/offline - open MyQRLWallet to answer/);
+    expect(ui.showSavedPairing).not.toHaveBeenCalledWith(SILENT);
+  });
+
+  it('says what it does when the tab comes back into view and the search starts again', () => {
+    const { page } = returningPage();
+    manager.searches();
+    manager.givesUp();
+
+    manager.searches();
+    expect(page).toMatchObject({ account: null, label: LOOKING });
+    manager.givesUp();
+    expect(page).toMatchObject({ account: null, label: SILENT });
+    manager.walletAnswers();
+    expect(page.account).toBe(ACCOUNT);
+  });
+
+  it('on a phone keeps the account of a wallet that was there an hour ago', () => {
+    const { page, qrl } = returningPage({ mobile: true });
+    expect(page).toMatchObject({ account: ACCOUNT, active: qrl, label: 'reconnecting' });
+
+    manager.searches();
+    expect(page.label).toMatch(/actions will reopen it/);
+    manager.givesUp();
+
+    expect(page.account).toBe(ACCOUNT);
+    expect(page.label).toMatch(/offline - actions will reopen it/);
+  });
+
+  it.each([
+    ['25 hours ago', Date.now() - 25 * HOUR],
+    ['at a time nobody noted', null],
+  ])('on a phone shows no account when the wallet was last there %s', (_when, lastSeen) => {
+    const { page } = returningPage({ mobile: true, lastSeen });
+    expect(page).toMatchObject({ account: null, label: LOOKING });
+
+    manager.searches();
+    manager.givesUp();
+
+    expect(page).toMatchObject({ account: null, label: SILENT });
+  });
+
+  it('takes the account off a page that stayed open for a day without its wallet', () => {
+    vi.useFakeTimers();
+    const { page } = returningPage();
+    manager.walletAnswers();
+    manager.setStatus('waiting');
+    vi.advanceTimersByTime(25 * HOUR);
+
+    manager.givesUp();
+    expect(page).toMatchObject({ account: null, label: SILENT });
+
+    manager.searches();
+    expect(page).toMatchObject({ account: null, label: LOOKING });
+  });
+
+  it('keeps the account through a short break of its own line after a day of use', () => {
+    const { page, seen } = returningPage();
+    manager.walletAnswers();
+    seen.at = Date.now() - 25 * HOUR;
+
+    manager.setStatus('reconnecting');
+    expect(page).toMatchObject({ account: ACCOUNT, label: 'reconnecting' });
+    manager.setStatus('connected');
+
+    expect(page).toMatchObject({ account: ACCOUNT, label: 'connected' });
+    expect(seen.at).toBeGreaterThan(Date.now() - 1000);
+  });
+
+  it('keeps the account when its line drops after a day with the wallet there all the time', () => {
+    vi.useFakeTimers();
+    const { page } = returningPage();
+    manager.walletAnswers();
+    vi.advanceTimersByTime(25 * HOUR);
+
+    manager.setStatus('reconnecting');
+    manager.givesUp();
+
+    expect(page.account).toBe(ACCOUNT);
+    expect(page.label).toMatch(/offline - open MyQRLWallet to answer/);
+  });
+
+  it('takes the account off after the computer has slept for a day', () => {
+    vi.useFakeTimers();
+    const { page } = returningPage();
+    manager.walletAnswers();
+    // Asleep: the clock goes on and the timers stand still.
+    vi.setSystemTime(Date.now() + 25 * HOUR);
+    vi.advanceTimersByTime(HOUR / 6);
+
+    manager.setStatus('reconnecting');
+    manager.givesUp();
+
+    expect(page).toMatchObject({ account: null, label: SILENT });
+  });
+
+  it('keeps the account of a wallet that has answered in a browser that stores no time', () => {
+    const { page, seen } = returningPage();
+    manager.walletAnswers();
+    seen.at = null;
+
+    manager.setStatus('waiting');
+    seen.at = null;
+    manager.givesUp();
+
+    expect(page.account).toBe(ACCOUNT);
+  });
+
+  it('New Connection works while the wallet is silent and asks for the account', async () => {
+    const { flow, page, ui } = returningPage();
+    manager.searches();
+    manager.givesUp();
+    manager.paired = undefined;
+
+    await flow.newConnection();
+    expect(ui.showQR).toHaveBeenCalledTimes(1);
+    expect(page.label).toBe('waiting');
+    manager.walletPairs();
+    await answerAccountRequest();
+
+    await vi.waitFor(() => {
+      expect(page.account).toBe(ACCOUNT);
+    });
+  });
+
+  it('shows a new code when the wallet says it has ended the pairing', async () => {
+    const { page, ui } = returningPage();
+
+    manager.setStatus('reconnecting');
+    manager.walletEnds();
+
+    await vi.waitFor(() => {
+      expect(ui.showQR).toHaveBeenCalledTimes(1);
+    });
+    expect(page.account).toBeNull();
+  });
+
+  it('comes back in a second tab when the tab that held it is closed', () => {
+    const { page, qrl } = returningPage();
+    manager.setStatus('reconnecting');
+    manager.setStatus('disconnected', 'owned_by_another_tab');
+    expect(page).toMatchObject({ account: null, active: null, pickerShown: true });
+
+    manager.walletAnswers();
+
+    expect(page).toMatchObject({ account: ACCOUNT, active: qrl });
+  });
+
+  it('stays at the picker when another wallet was used in between', () => {
+    const { flow, page } = returningPage();
+    manager.setStatus('reconnecting');
+    manager.setStatus('disconnected', 'owned_by_another_tab');
+    flow.otherWalletChosen();
+
+    manager.walletAnswers();
+
+    expect(page).toMatchObject({ account: null, active: null, pickerShown: true });
+  });
+
+  it('leaves a page alone that uses another wallet by now', () => {
+    const { page } = returningPage();
+    const extension = {};
+    page.active = extension;
+    page.account = null;
+    page.label = 'Connected via an extension';
+
+    manager.walletAnswers();
+
+    expect(page).toMatchObject({ active: extension, account: null });
+    expect(page.label).toBe('Connected via an extension');
+  });
+
+  it('notes when the wallet leaves, and nothing when only the own socket drops', () => {
+    const { seen } = returningPage();
+    manager.walletAnswers();
+
+    seen.at = 1;
+    manager.setStatus('reconnecting');
+    manager.setStatus('waiting');
+    expect(seen.at).toBe(1);
+
+    manager.setStatus('connected');
+    seen.at = 1;
+    manager.setStatus('waiting');
+    expect(seen.at).toBeGreaterThan(Date.now() - 1000);
   });
 });

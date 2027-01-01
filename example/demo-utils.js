@@ -54,6 +54,27 @@ export function makeTypedDemoPayload(account, chainId, now = Date.now()) {
   };
 }
 
+/** MyQRLWallet keeps a pairing for this long at most after the two were last connected. */
+export const PAIRING_MEMORY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Whether a saved pairing counts as a connected wallet.
+ *
+ * A pairing that is saved in the browser says nothing about the wallet: it may
+ * have ended that pairing while the page was closed, and the relay passes that
+ * on for a day only. So the pairing counts once the wallet has answered on this
+ * page. On a phone the wallet app sleeps behind the browser and cannot answer;
+ * there a saved account counts too, because the next request opens the app.
+ * After a day without each other neither holds: the wallet has dropped the
+ * pairing by then.
+ */
+export function savedPairingCounts({ answeredHere, isMobile, accounts, lastSeen, now }) {
+  // No time noted, for example in a browser that stores nothing: only an answer counts.
+  if (lastSeen === null) return answeredHere;
+  if (Math.abs(now - lastSeen) >= PAIRING_MEMORY_MS) return false;
+  return answeredHere || (isMobile && accounts.length === 1);
+}
+
 /**
  * What the example does with a provider `disconnect` event. Pure so the order
  * of the checks can be tested.
@@ -61,9 +82,17 @@ export function makeTypedDemoPayload(account, chainId, now = Date.now()) {
  * An event that arrives while the example's own getConnectionURI,
  * newConnection or disconnect call is running is that call's own doing and is
  * ignored. A reason that arrives when the provider is no longer disconnected
- * belongs to a connection that was already replaced.
+ * belongs to a connection that was already replaced. A wallet that is merely
+ * away keeps its account on the page only while the pairing still counts.
  */
-export function planDisconnect({ reason, relayActive, status, ownCallInFlight, hasStoredSession }) {
+export function planDisconnect({
+  reason,
+  relayActive,
+  status,
+  ownCallInFlight,
+  hasStoredSession,
+  pairingCounts,
+}) {
   if (ownCallInFlight) return 'own-call';
   if (reason === 'session_not_restorable' || reason === 'owned_by_another_tab') {
     if (status !== 'disconnected') return 'ignore';
@@ -71,6 +100,8 @@ export function planDisconnect({ reason, relayActive, status, ownCallInFlight, h
     return reason === 'owned_by_another_tab' ? 'show-owned-elsewhere' : 'show-not-restorable';
   }
   if (!relayActive) return 'status-only';
-  if (reason === 'wallet_away' || hasStoredSession) return 'show-offline-hint';
+  if (reason === 'wallet_away' || hasStoredSession) {
+    return pairingCounts ? 'show-offline-hint' : 'show-silent-wallet';
+  }
   return 'regenerate';
 }

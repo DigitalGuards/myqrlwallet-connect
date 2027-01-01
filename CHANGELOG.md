@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The example shows the account of a pairing saved by an earlier visit only
+  after the wallet has answered. Until now it showed the old address and active
+  buttons for a wallet that had ended the pairing long ago. On a phone, where the
+  wallet app sleeps behind the browser, the saved account still shows at once
+  when the wallet was there less than 24 hours ago.
+- README, "Sessions": the rule behind it, with a code sample, and how long the
+  wallet keeps a pairing. The advice to treat a stored session as a wallet that
+  any request brings back is gone.
+
 ## [connect-ui 0.7.1] - 2026-12-09
 
 ### Fixed
