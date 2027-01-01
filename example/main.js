@@ -350,10 +350,6 @@ window.addEventListener('eip6963:announceProvider', (event) => {
   }
 });
 
-// Spec: dispatch requestProvider after listener is registered so any wallet
-// that already announced before we listened will re-announce.
-window.dispatchEvent(new Event('eip6963:requestProvider'));
-
 // ─── Active-wallet UI helpers ────────────────────────────
 function showConnectedUI(accounts, providerInfo) {
   if (!Array.isArray(accounts) || accounts.length !== 1 || !isCurrentQrlAddress(accounts[0])) {
@@ -671,13 +667,13 @@ async function connectWith(detail) {
   if (detail.info.rdns === QRL_CONNECT_RDNS) {
     await relayFlow.connectViaRelay(detail);
   } else {
+    relayFlow.otherWalletChosen();
     await connectViaExtension(detail);
   }
 }
 
 async function connectViaExtension(detail, restore = false) {
   disposeExtensionSession();
-  relayFlow.otherWalletChosen();
   activeProvider = detail.provider;
   activeProviderInfo = detail.info;
   syncApprovalWallet(activeProviderInfo);
@@ -1159,6 +1155,12 @@ btnRpc.addEventListener('click', async () => {
 });
 
 // ─── Init ────────────────────────────────────────────────
+// Spec: dispatch requestProvider after the listener is registered, so any
+// wallet that already announced before we listened will re-announce. Wallets
+// answer at once, and the extension of the last visit is restored right there:
+// that uses most of this file, so the request comes after all of it.
+window.dispatchEvent(new Event('eip6963:requestProvider'));
+
 log(`Relay: ${RELAY_URL}`, 'info');
 log(`Platform: ${navigator.userAgent.includes('Mobile') ? 'Mobile' : 'Desktop'}`, 'info');
 
