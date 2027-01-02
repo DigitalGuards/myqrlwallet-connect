@@ -82,7 +82,8 @@ export function savedPairingCounts({ answeredHere, isMobile, accounts, lastSeen,
  * An event that arrives while the example's own getConnectionURI,
  * newConnection or disconnect call is running is that call's own doing and is
  * ignored. A reason that arrives when the provider is no longer disconnected
- * belongs to a connection that was already replaced. A wallet that is merely
+ * belongs to a connection that was already replaced. While the page uses another
+ * wallet, or none, the event only goes into the log. A wallet that is merely
  * away keeps its account on the page only while the pairing still counts.
  */
 export function planDisconnect({
@@ -96,10 +97,10 @@ export function planDisconnect({
   if (ownCallInFlight) return 'own-call';
   if (reason === 'session_not_restorable' || reason === 'owned_by_another_tab') {
     if (status !== 'disconnected') return 'ignore';
-    if (!relayActive) return 'status-only';
+    if (!relayActive) return 'log-only';
     return reason === 'owned_by_another_tab' ? 'show-owned-elsewhere' : 'show-not-restorable';
   }
-  if (!relayActive) return 'status-only';
+  if (!relayActive) return 'log-only';
   if (reason === 'wallet_away' || hasStoredSession) {
     return pairingCounts ? 'show-offline-hint' : 'show-silent-wallet';
   }

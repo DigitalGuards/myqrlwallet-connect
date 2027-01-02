@@ -601,6 +601,29 @@ describe('a pairing saved by an earlier visit', () => {
     expect(page.label).toBe('Connected via an extension');
   });
 
+  it('leaves the words of another wallet alone, whatever the saved pairing reports', () => {
+    const { flow, page, ui } = returningPage();
+    flow.otherWalletChosen();
+    const extension = {};
+    const shown = { account: 'its account', label: 'Connected via an extension' };
+    Object.assign(page, shown, { active: extension });
+
+    manager.setStatus('reconnecting');
+    manager.setStatus('disconnected', 'owned_by_another_tab');
+    expect(page).toMatchObject(shown);
+
+    manager.walletAnswers();
+    manager.searches();
+    manager.givesUp();
+    expect(page).toMatchObject(shown);
+
+    manager.walletAnswers();
+    manager.walletEnds();
+    expect(page).toMatchObject(shown);
+    expect(page.active).toBe(extension);
+    expect(ui.showQR).not.toHaveBeenCalled();
+  });
+
   it('notes when the wallet leaves, and nothing when only the own socket drops', () => {
     const { seen } = returningPage();
     manager.walletAnswers();
