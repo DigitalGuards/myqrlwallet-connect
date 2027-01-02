@@ -194,6 +194,9 @@ for the selected extension and dispose the previous helper when selecting a
 different provider. Persist the selected wallet's identifier only while
 `state.intent` is true, and rediscover its provider before calling `restore()`.
 The reference example uses session storage for this intent across page reloads.
+The intent belongs to one tab, while a pairing saved by the SDK is shared by every
+tab of your site. When a tab finds both, restore the extension and leave the saved
+pairing alone: another tab may be using it.
 
 The helper installs `accountsChanged`, `chainChanged`, and `disconnect`
 listeners before requesting or probing accounts. Old listeners and pending
