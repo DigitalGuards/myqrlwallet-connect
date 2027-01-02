@@ -24,8 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   complete. A browser extension answers at once and is restored in that moment;
   until now this ran too early and left a `ReferenceError` in the console.
 - A tab of the example that uses a browser extension keeps it over a reload, also
-  while another tab is paired with MyQRLWallet. Until now that pairing took the
-  page.
+  while another tab is paired with MyQRLWallet. Until now the tab was back at the
+  list of wallets.
 
 ## [connect-ui 0.7.1] - 2026-12-09
 
