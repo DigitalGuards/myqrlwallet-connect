@@ -221,6 +221,12 @@ export function createRelayFlow({
       return;
     }
 
+    if (plan === 'log-only') {
+      // The page shows another wallet, or the picker, and their words stay.
+      ui.log(`QRL Connect: ${message}`, 'info');
+      return;
+    }
+
     if (plan === 'show-not-restorable' || plan === 'show-owned-elsewhere') {
       // Not restorable: the SDK already dropped the pairing, so show the picker
       // and let the user pair again without reloading the page. Owned elsewhere:
@@ -247,8 +253,6 @@ export function createRelayFlow({
 
     ui.log(`Wallet disconnected: ${message} (${code})`, 'error');
     ui.updateStatus(status.DISCONNECTED);
-
-    if (plan === 'status-only') return;
 
     if (plan === 'show-offline-hint') {
       // The pairing is intact (the reconnect probe gave up on an absent

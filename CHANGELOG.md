@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The example asks the wallets to announce themselves when its script is
   complete. A browser extension answers at once and is restored in that moment;
   until now this ran too early and left a `ReferenceError` in the console.
+- A tab of the example that uses a browser extension keeps it over a reload, also
+  while another tab is paired with MyQRLWallet. Until now that pairing took the
+  page.
 
 ## [connect-ui 0.7.1] - 2026-12-09
 

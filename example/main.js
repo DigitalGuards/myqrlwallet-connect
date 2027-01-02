@@ -345,7 +345,10 @@ window.addEventListener('eip6963:announceProvider', (event) => {
   discovered.set(detail.info.uuid, detail);
   log(`Wallet detected: ${detail.info.name} (${detail.info.rdns})`, 'info');
   renderWalletPicker();
-  if (detail.info.rdns === rememberedExtension() && !activeProvider && !qrl.hasStoredSession()) {
+  // This tab used the extension before the reload. It goes before a pairing that
+  // is saved in the browser: that one belongs to another tab or an earlier visit.
+  if (detail.info.rdns === rememberedExtension() && !extensionSession) {
+    relayFlow.otherWalletChosen();
     void connectViaExtension(detail, true);
   }
 });
@@ -1172,8 +1175,9 @@ log(`Platform: ${navigator.userAgent.includes('Mobile') ? 'Mobile' : 'Desktop'}`
 // runs in the QRLConnect constructor), and the account comes onto the page when
 // the wallet answers. A wallet that stays absent past the probe window surfaces
 // a 'disconnect' event, and the flow then says that it does not answer.
-if (qrl.hasStoredSession()) {
-  relayFlow.restoreSaved();
-} else {
-  log('No stored session. Pick a wallet to start.', 'info');
+//
+// None of this when the tab is already going back to its extension.
+if (!extensionSession) {
+  if (qrl.hasStoredSession()) relayFlow.restoreSaved();
+  else log('No stored session. Pick a wallet to start.', 'info');
 }

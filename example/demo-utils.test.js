@@ -144,8 +144,8 @@ describe('planDisconnect', () => {
     expect(planDisconnect({ ...silent, hasStoredSession: false })).toBe('regenerate');
   });
 
-  it('regenerates after a wallet-initiated disconnect and reports other pages as status only', () => {
+  it('regenerates after a wallet-initiated disconnect, and only logs it for another wallet', () => {
     expect(planDisconnect(base)).toBe('regenerate');
-    expect(planDisconnect({ ...base, relayActive: false })).toBe('status-only');
+    expect(planDisconnect({ ...base, relayActive: false })).toBe('log-only');
   });
 });
