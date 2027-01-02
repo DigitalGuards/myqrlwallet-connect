@@ -577,6 +577,33 @@ describe('a pairing saved by an earlier visit', () => {
     expect(page).toMatchObject({ account: ACCOUNT, active: qrl });
   });
 
+  it('stops naming another tab when that one is closed and the wallet stays away', () => {
+    const { page } = returningPage();
+    manager.setStatus('reconnecting');
+    manager.setStatus('disconnected', 'owned_by_another_tab');
+    expect(page.label).toMatch(/another tab/);
+
+    // This tab takes the pairing over and looks for the wallet.
+    manager.searches();
+    manager.givesUp();
+
+    expect(page).toMatchObject({ account: null, active: null, pickerShown: true });
+    expect(page.label).not.toMatch(/another tab/);
+  });
+
+  it('stops naming another tab when that one is closed and the pairing is over', () => {
+    const { page, ui } = returningPage();
+    manager.setStatus('reconnecting');
+    manager.setStatus('disconnected', 'owned_by_another_tab');
+
+    manager.searches();
+    manager.walletEnds();
+
+    expect(page).toMatchObject({ account: null, active: null, pickerShown: true });
+    expect(page.label).not.toMatch(/another tab/);
+    expect(ui.showQR).not.toHaveBeenCalled();
+  });
+
   it('stays at the picker when another wallet was used in between', () => {
     const { flow, page } = returningPage();
     manager.setStatus('reconnecting');

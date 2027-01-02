@@ -221,9 +221,11 @@ export function createRelayFlow({
       return;
     }
 
-    if (plan === 'log-only') {
-      // The page shows another wallet, or the picker, and their words stay.
+    if (plan === 'not-in-use') {
       ui.log(`QRL Connect: ${message}`, 'info');
+      // Another wallet's words on the page stay. With no wallet in use, "paired in
+      // another tab" has to go: this tab holds the pairing by now, or it is over.
+      if (getActive() === null) ui.updateStatus(status.DISCONNECTED);
       return;
     }
 
